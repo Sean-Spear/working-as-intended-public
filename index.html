@@ -15,7 +15,7 @@
 <canvas id="game"></canvas>
 <canvas id="ui"></canvas>
 <script>
-const WAI_BUILD = 'build 2026-11-21 · 2051955';
+const WAI_BUILD = 'build 2026-12-17 · 50b278f';
 // ---- src/core.js
 // ============================================================================
 // WORKING AS INTENDED — core: constants, math, RNG, input, audio
@@ -18700,51 +18700,111 @@ WAI.courierNotice = courierNotice;
   }
   function poles(c, pts) { for (const [x, y, col] of pts) { c.fillStyle = col; c.fillRect(P(x), P(y) - 14, 2, 14); c.fillStyle = '#f6f2e6'; c.fillRect(P(x), P(y) - 10, 2, 2); } }
 
-  // ======================================================================== THE LONG SLOPE (cell 7 only)
-  const SL = { A: [10, 14, 84, 44], R: [84, 44, 97, 44] };
+  // ======================================================================== THE LONG SLOPE (cell 7 only): THE EAST FACE
+  // Highlands Reimagined (DEVELOPER_NOTES §74; spec in HIGHLANDS_REIMAGINED.md). The mountain's great descent, authored
+  // as one run you learn:
+  //   THE CHUTE      from the START banner, steep: let it run.
+  //   THE CREVASSE   a kicker over a crevasse. Jump at the lip and you clear it. Short of it, there's a crane under
+  //                  the lip and a thin wind up the crevasse (it lifts paper, not a person): catch it, rise, glide over.
+  //                  (Walkers without skis cross the same way.)
+  //   THE ICE BRIDGE a gentle stretch, then a roller under a bridge of ice hung with icicles. Over the roller too fast
+  //                  and it throws you into them: brake on the gentle stretch (hold back), then let it go.
+  //   THE LAST PITCH the steepest and longest: tuck (Down) and go.
+  //   THE CLIFF      the run-out ends at a sheer drop. Folded in quarters, the Lower Station's west wall is pinned to
+  //                  the cliff's lip (the Seam): fly off it at speed and you come out high in the station, still
+  //                  flying. Otherwise you fall: down the drop, out of the bottom of the page and into the gorge below
+  //                  (the Hanging Gorge, (3,D)), past its frozen waterfall, onto the Ski Club's porch.
+  // The way back up: a crane on the run-out and four gusts up the slope (5/5). From the gorge, its climb comes up the
+  // drop, where a crane keeps over the way up and the drop's wind lifts it to the run-out.
+  const SL = { W: 140, H: 64, chute: [10, 14, 32, 28], kick: [32, 28, 34, 27], lip: [60, 30], flat: [63, 30, 79, 33], roll: [79, 33, 82, 31.5], pitch: [82, 31.5, 118, 52],
+    runout: [118, 132, 52], lintel: [81, 25, 12], crane: [37.5, 30.5], gusts: [[118, 50], [96, 38], [64, 28], [24, 21]] };
+  SL.niche = [SL.runout[1] + 0.6, SL.runout[2] + 5];   // (the drop's crane: against the cliff, out of a falling skier's way; steer to it coming up)
+  WAI.SLOPE = SL;
   ROOM_DEFS.hl_slope = {
     id: 'hl_slope', name: 'The Long Slope', short: 'Long Slope', subtitle: 'The Highlands', theme: 'highland', tileStyle: () => 'snow',
-    W: 100, H: 50, doorSides: ['L', 'D'], avoidCells: only(7), spawn: { x: 5, y: 14 },
+    W: SL.W, H: SL.H, doorSides: ['L', 'D'], avoidCells: only(7), spawn: { x: 5, y: 14 },
     build(b) {
+      const H = SL.H, [r0, r1, ry] = SL.runout, vx = r1, vw = SL.W - 2 - r1;   // the run-out, x r0..r1-1 at ry; the drop beyond it
       b.shell(); b.door('L', 9, 13);
-      b.fill(0, 14, 10, 36);                                         // the top: a little platform
+      b.fill(0, 14, 10, H - 14);                                     // the top: the start
       b.plat(5, 11, 3);                                              // (a step, under the west wall's thin spot)
-      WAI.rampBody(b, ...SL.A, 50); b.fill(84, 44, 16, 6);          // the slope, and its run-out to the paper's edge
-      b.door('D', 86, 89); b.clear(86, 44, 4, 3); b.plat(86, 44, 4);   // (a hatch in the run-out: down to row four)
-      // THE WAY BACK UP (Redesign 5/5): no more ledges. A crane keeps to the run-out, and the wind comes up the slope
-      // in three gusts: the tall one at the run-out, one halfway, one near the top. Catch the crane, rise, glide west
-      // into the next gust, rise, glide, and the last one sets you down by the START banner. (They lift paper, not
-      // a person: a skier's jump over the slope falls as it always did.) On foot, the deep snow walks back up too.
-      b.ent('crane', { id: 'sl_roost', x: 90.5, y: 42.4 });
-      for (const [x, h] of [[84, 43], [52, 30], [26, 19]]) b.ent('draft', { x, y: 1, w: 5, h, paperOnly: true });
-      // (the slope is a ramp; the run-out isn't: off the snow she's on her feet, and the last few yards cost what they cost)
-      b.ent('ramp', { x0: SL.A[0], y0: SL.A[1], x1: SL.A[2], y1: SL.A[3] });
-      // THE SEAM: where the slope runs off the edge of the paper, it's creased
-      b.ent('fold', { id: 'seam_e', sheet: 'Q', to: seamE, x: 92, y: 36, len: 8, dir: 'R', depth: 5 });
+      WAI.rampBody(b, ...SL.chute, H); WAI.rampBody(b, ...SL.kick, H);
+      const cx0 = SL.kick[2], cx1 = SL.lip[0];
+      b.fill(cx0, H - 4, cx1 - cx0, 4); b.spikes(cx0, H - 5, cx1 - cx0);   // the crevasse's floor: ice
+      b.fill(SL.lip[0], SL.lip[1], SL.flat[0] - SL.lip[0], H - SL.lip[1]);   // its far lip (a little flat to land on)
+      WAI.rampBody(b, ...SL.flat, H); WAI.rampBody(b, ...SL.roll, H); WAI.rampBody(b, ...SL.pitch, H);
+      b.fill(SL.lintel[0], SL.lintel[1], SL.lintel[2], 3); b.spikes(SL.lintel[0], SL.lintel[1] + 3, SL.lintel[2], 'D');   // the ice bridge
+      b.fill(r0, ry, r1 - r0, H - ry);                               // the run-out, to the cliff
+      b.door('D', vx, vx + vw - 1);                                  // the drop: out of the bottom of the page, into the gorge
+      for (const [a0, a1, a2, a3] of [SL.chute, SL.kick, SL.flat, SL.roll, SL.pitch]) b.ent('ramp', { x0: a0, y0: a1, x1: a2, y1: a3 });
+      b.ent('crane', { id: 'sl_crev', x: SL.crane[0], y: SL.crane[1] });
+      b.ent('draft', { x: cx0 + 2, y: 18, w: cx1 - cx0 - 3, h: H - 23, paperOnly: true });
+      // THE WAY BACK UP: a crane on the run-out, four gusts up the slope (they lift paper, not a person)
+      b.ent('crane', { id: 'sl_roost', x: r0 + 8.5, y: ry - 1.6 });
+      for (const [x, h] of SL.gusts) b.ent('draft', { x, y: 1, w: 5, h, paperOnly: true });
+      // and up the drop from the gorge: the drop's crane, the drop's wind
+      b.ent('crane', { id: 'sl_niche', x: SL.niche[0], y: SL.niche[1] });
+      b.ent('draft', { x: r1 - 2, y: ry - 14, w: vw + 2, h: H - ry + 12, paperOnly: true });
+      // THE SEAM: on the cliff's lip (the station's west wall is pinned here, folded in quarters)
+      b.ent('fold', { id: 'seam_e', sheet: 'Q', to: seamE, x: r1, y: ry - 8, len: 8, dir: 'R', depth: 5 });
       // THE TOP: a thin spot high in the west wall, facing the long fold (it lies on the Col's east wall)
       b.ent('fold', { id: 'sl_long', sheet: 'I', to: slLong, x: 2, y: 1, len: 8, dir: 'L', depth: 6 });
-      b.ent('checkpoint', { x: 5, y: 14 });
-      // the Nineteenth tee: an old one, out on the run-out, facing the edge; and the club's strip, lying in the snow
-      b.ent('tee', { hole: 19, x: 87, y: 44, ball: { x: 88.5, y: 44 } });
-      b.ent('fold', { id: 'ls19', to: ls19, cx: 85, cy: 43.7, len: 3, angle: 270, depth: 2, loose: true });
+      b.ent('checkpoint', { x: 5, y: 14 }); b.ent('checkpoint', { x: SL.lip[0] + 1.5, y: SL.lip[1] }); b.ent('checkpoint', { x: r0 + 4, y: ry });
+      // the Nineteenth tee: an old one, out on the run-out, facing the cliff; and the club's strip, lying in the snow
+      b.ent('tee', { hole: 19, x: r0 + 6, y: ry, ball: { x: r0 + 7.5, y: ry } });
+      b.ent('fold', { id: 'ls19', to: ls19, cx: r0 + 4, cy: ry - 0.3, len: 3, angle: 270, depth: 2, loose: true });
       b.ent('sign', { x: 2, y: 11, w: 2, h: 3, look: 'sign', title: 'At the top',
         text: 'THE LONG SLOPE\n\nStraight down.\n\nCarved into the post, older: "it doesn\'t stop at the edge."' });
-      b.ent('sign', { x: 84, y: 41, w: 2, h: 3, look: 'sign', title: 'A tee box, half under the snow',
+      b.ent('sign', { x: r0 + 2, y: ry - 3, w: 2, h: 3, look: 'sign', title: 'A tee box, half under the snow',
         text: '19\n\nThe club\'s nineteenth hole. No yardage given.\n\nOn the back, in pencil: "The club\'s end is clipped in the chimney. Ours is about here somewhere. Stand it up."' });
+      b.ent('sign', { x: r1 - 3, y: ry - 3, w: 2, h: 3, look: 'sign', title: 'At the edge',
+        text: 'END OF RUN\n\nBelow: the gorge, and the Ski Club.\n\nPainted over, but you can still read it: "LOWER STATION, by the Seam. Pinned in quarters only."' });
       fn(b, c => {
-        poles(c, [[22, 18.5, '#c8402e'], [36, 24.2, '#3a6ab0'], [50, 29.9, '#c8402e'], [64, 35.6, '#3a6ab0'], [78, 41.3, '#c8402e']]);
-        // the crane's post on the run-out, and a wind-sock on each gust's pole (they show where the wind comes up)
-        c.fillStyle = '#5a4a3a'; c.fillRect(P(90.5) - 1, P(42.4) + 2, 2, P(1.6)); c.fillStyle = '#8a6a44'; c.fillRect(P(90.5) - 4, P(42.4) + 1, 8, 2);
-        for (const [x, y] of [[84, 43.6], [52, 31], [26, 20.4]]) { c.fillStyle = '#4a4a54'; c.fillRect(P(x) - 1, P(y) - 22, 1, 22); c.fillStyle = '#e8762e'; c.beginPath(); c.moveTo(P(x), P(y) - 22); c.lineTo(P(x) + 9, P(y) - 24); c.lineTo(P(x) + 9, P(y) - 20); c.lineTo(P(x), P(y) - 18); c.fill(); c.fillStyle = '#f6f2e6'; c.fillRect(P(x) + 3, P(y) - 22, 2, 3); }
-        // ski tracks, running off the end of the run-out into the crease
-        c.strokeStyle = 'rgba(150,170,200,0.55)'; c.lineWidth = 1; for (const o of [2, 5]) { c.beginPath(); c.moveTo(P(84), P(44) - o); c.lineTo(P(92), P(44) - o); c.stroke(); }
-        paperEdge(c, P(97), P(2), P(48));
-        // the Foldkeeper's pins, along the edge (the Seam is held)
-        for (const y of [8, 22, 34]) { c.fillStyle = '#c9a24a'; c.fillRect(P(96), P(y), 3, 3); c.fillStyle = '#fff4c8'; c.fillRect(P(96), P(y), 1, 1); }
+        const W = SL.W;
+        // THE EAST FACE behind it all: the mountain's own flank, far off and huge, its ridge lines creased like paper
+        c.fillStyle = 'rgba(150,164,190,0.35)'; c.beginPath(); c.moveTo(0, P(4)); c.lineTo(P(44), P(-2)); c.lineTo(P(W), P(30)); c.lineTo(P(W), P(H)); c.lineTo(0, P(H)); c.fill();
+        c.strokeStyle = 'rgba(255,255,255,0.35)'; c.lineWidth = 1; for (const [x0, y0, x1, y1] of [[44, -2, 76, 40], [44, -2, 22, 30], [100, 18, 112, 52]]) { c.beginPath(); c.moveTo(P(x0), P(y0)); c.lineTo(P(x1), P(y1)); c.stroke(); }
+        // graphite construction marks: the surveyor's contour lines across the face
+        c.strokeStyle = 'rgba(70,70,90,0.12)'; for (let k = 0; k < 6; k++) { c.beginPath(); c.moveTo(0, P(18 + k * 7)); c.quadraticCurveTo(P(W / 2), P(10 + k * 8), P(W), P(26 + k * 6)); c.stroke(); }
+        const on = (R, x) => R[1] + (R[3] - R[1]) * (x - R[0]) / (R[2] - R[0]);
+        poles(c, [[20, on(SL.chute, 20) - 0.1, '#c8402e'], [27, on(SL.chute, 27), '#3a6ab0'], [68, on(SL.flat, 68), '#c8402e'], [75, on(SL.flat, 75), '#3a6ab0'], [92, on(SL.pitch, 92), '#c8402e'], [104, on(SL.pitch, 104), '#3a6ab0'], [114, on(SL.pitch, 114), '#c8402e']]);
+        // the crevasse: blue ice walls, mist low down
+        c.fillStyle = 'rgba(120,160,210,0.28)'; c.fillRect(P(cx0), P(SL.kick[3]), P(cx1 - cx0), P(H - 5 - SL.kick[3]));
+        for (let k = 0; k < 7; k++) { c.fillStyle = 'rgba(240,246,252,0.3)'; c.beginPath(); c.ellipse(P(cx0 + 2 + k * 3.4), P(H - 8), P(3), P(1.2), 0, 0, 7); c.fill(); }
+        // the ice bridge: an arch of old ice thrown across the run from one shoulder of the mountain to the other (its
+        // legs stand either side of the run, off the line you ski: drawn pale and behind)
+        // (Two solid legs, wider at the foot, a shadowed inner face: it has to read as an arch you ski under, not a block.)
+        const [lx, ly, lw] = SL.lintel;
+        const leg = (xo, xi, gx0, gx1, slope) => { c.fillStyle = '#b4cfea'; c.beginPath(); c.moveTo(P(xo), P(ly)); c.lineTo(P(xi), P(ly + 3)); c.lineTo(P(gx1), P(on(slope, gx1) + 0.4)); c.lineTo(P(gx0), P(on(slope, gx0) + 0.4)); c.closePath(); c.fill();
+          c.fillStyle = 'rgba(90,130,180,0.45)'; c.beginPath(); c.moveTo(P(xi), P(ly + 3)); c.lineTo(P(gx1), P(on(slope, gx1) + 0.4)); c.lineTo(P(gx1 + (xi < xo ? 1.2 : -1.2)), P(on(slope, gx1) + 0.4)); c.lineTo(P(xi + (xi < xo ? 1 : -1)), P(ly + 3)); c.closePath(); c.fill();
+          c.fillStyle = 'rgba(255,255,255,0.55)'; c.fillRect(P(Math.min(xo, xi)) + 2, P(ly + 3), 2, P(on(slope, gx0) - ly - 3)); };
+        leg(lx - 1.5, lx + 1.5, lx - 5, lx + 0.5, SL.flat[2] > lx - 5 ? SL.flat : SL.pitch);
+        leg(lx + lw + 1.5, lx + lw - 1.5, lx + lw + 5, lx + lw - 0.5, SL.pitch);
+        c.fillStyle = 'rgba(255,255,255,0.4)'; c.fillRect(P(lx - 5), P(ly - 1), P(lw + 10), 1);
+        // the run-out, the cliff, the drop: mist rising out of the gorge, the top of its frozen falls far below
+        c.fillStyle = 'rgba(110,140,186,0.35)'; c.fillRect(P(vx), P(ry - 14), P(vw), P(H - ry + 14));
+        for (let k = 0; k < 6; k++) { c.fillStyle = 'rgba(236,244,252,0.35)'; c.beginPath(); c.ellipse(P(vx + (k % 3) * 2.5), P(ry + 2 + k * 1.5), P(4), P(1.1), 0, 0, 7); c.fill(); }
+        for (let k = 0; k < vw; k += 2) { c.fillStyle = 'rgba(210,232,250,0.8)'; c.fillRect(P(vx + k) + 2, P(H - 4), 5, P(4)); }
+        // ski tracks, running off the end of the run-out to the lip
+        c.strokeStyle = 'rgba(150,170,200,0.55)'; c.lineWidth = 1; for (const o of [2, 5]) { c.beginPath(); c.moveTo(P(r0), P(ry) - o); c.lineTo(P(r1), P(ry) - o); c.stroke(); }
+        paperEdge(c, P(W - 3), P(2), P(H - 2));
+        // the Foldkeeper's pins, along the cliff's lip (where the Seam is held, in quarters)
+        for (const y of [ry - 7, ry - 4, ry - 1]) { c.fillStyle = '#c9a24a'; c.fillRect(P(r1) - 4, P(y), 3, 3); c.fillStyle = '#fff4c8'; c.fillRect(P(r1) - 4, P(y), 1, 1); }
+        // the drop crane's thread from the lip; the run-out crane's post; a wind-sock on each gust's pole
+        c.strokeStyle = 'rgba(60,60,80,0.45)'; c.beginPath(); c.moveTo(P(r1), P(ry) + 2); c.quadraticCurveTo(P(SL.niche[0]), P(ry + 1), P(SL.niche[0]), P(SL.niche[1]) - 6); c.stroke();
+        c.fillStyle = '#5a4a3a'; c.fillRect(P(r0 + 8.5) - 1, P(ry - 1.6) + 2, 2, P(1.6)); c.fillStyle = '#8a6a44'; c.fillRect(P(r0 + 8.5) - 4, P(ry - 1.6) + 1, 8, 2);
+        for (const [x, h] of SL.gusts) { const y = h + 1.4; c.fillStyle = '#4a4a54'; c.fillRect(P(x) - 1, P(y) - 22, 1, 22); c.fillStyle = '#e8762e'; c.beginPath(); c.moveTo(P(x), P(y) - 22); c.lineTo(P(x) + 9, P(y) - 24); c.lineTo(P(x) + 9, P(y) - 20); c.lineTo(P(x), P(y) - 18); c.fill(); c.fillStyle = '#f6f2e6'; c.fillRect(P(x) + 3, P(y) - 22, 2, 3); }
         // the start, under the west wall: a banner on two poles (what the Col sees through its buttress)
         c.fillStyle = '#5a4a3a'; c.fillRect(P(3), P(2), 1, P(12)); c.fillRect(P(9), P(2), 1, P(12));
         c.fillStyle = '#c8402e'; c.fillRect(P(3), P(3), P(6) + 1, P(2)); c.fillStyle = '#f6f2e6'; c.font = 'bold 6px Georgia, serif'; c.textAlign = 'center'; c.fillText('START', P(6) + 0.5, P(3) + 11); c.textAlign = 'left';
       });
+      // the ice bridge (in front of its rock): blue-white ice, a highlight, the icicles' glint
+      fn(b, c => {
+        const [x, y, w] = SL.lintel;
+        c.fillStyle = '#d6e8f8'; c.fillRect(P(x), P(y), P(w), P(3)); c.fillStyle = '#ffffff'; c.fillRect(P(x), P(y), P(w), 2);
+        c.fillStyle = 'rgba(120,160,210,0.5)'; c.fillRect(P(x), P(y + 3) - 3, P(w), 3);
+        c.fillStyle = 'rgba(255,255,255,0.7)'; for (let k = 0; k < w; k += 3) c.fillRect(P(x + k) + 2, P(y) + 6, 4, 1);
+      }, true);
     },
   };
 
@@ -18822,15 +18882,22 @@ WAI.courierNotice = courierNotice;
         c.fillStyle = '#1e3a5a'; c.fillRect(P(41), P(22) + 1, 22, 7); c.fillStyle = '#f2ead6'; c.font = 'bold 5px monospace'; c.fillText('No. 4', P(41) + 3, P(22) + 7);
         // the signal post, the semaphore arm at danger, and its lamp
         c.fillStyle = IRON; c.fillRect(P(40), P(13), 2, P(9)); c.fillRect(P(40) - 2, P(13), 6, 2);
-        c.fillStyle = '#c8402e'; c.fillRect(P(41), P(14), 20, 4); c.fillStyle = '#f6f2e6'; c.fillRect(P(41) + 14, P(14), 3, 4);
-        c.fillStyle = '#2a2a30'; c.fillRect(P(40) - 5, P(14) - 1, 6, 8); c.fillStyle = '#e8402e'; c.fillRect(P(40) - 4, P(14), 4, 3); c.fillStyle = '#5ac85a'; c.fillRect(P(40) - 4, P(14) + 4, 4, 2);
-        c.fillStyle = 'rgba(255,120,80,0.25)'; c.beginPath(); c.arc(P(40) - 2, P(14) + 1, 6, 0, 7); c.fill();
         paperEdge(c, P(2) - 2, P(2), P(48));
         // the upper platform's board, hung under the roof: No. 2, and the way up (what the Col sees through its rock)
         c.fillStyle = '#4a3a2a'; c.fillRect(P(4), P(1), 1, P(4)); c.fillRect(P(11), P(1), 1, P(4));
         c.fillStyle = '#1e3a5a'; c.fillRect(P(3), P(5), P(9), P(3)); c.fillStyle = '#f2ead6'; c.font = 'bold 5px monospace'; c.fillText('UPPER PLATFORM', P(3) + 2, P(5) + 8); c.fillStyle = '#c8402e'; c.fillText('No.2  ▲', P(3) + 2, P(5) + 15 + 1);
       });
       fn(b, c => cabinShell(c, P(3), P(16), P(9)), true);
+      // the semaphore (Highlands Reimagined): at danger, red lamp lit, until someone lands on the gantry and takes its
+      // postmark; then the arm drops to clear and the lamp goes green, for the rest of the night
+      b.ent('prop', { x: 40, y: 13, drawFn: (c, e) => {
+        const g = e.game, clear = !!(g.run && g.run.stamps && g.run.stamps.signal), t = clear ? Math.min(1, (g.time - (e._ct || (e._ct = g.time))) * 2) : (e._ct = 0, 0);
+        const x = P(40) + 1, y = P(14) + 2, a = 0.7 * t;
+        c.save(); c.translate(x, y); c.rotate(a); c.fillStyle = '#c8402e'; c.fillRect(0, -2, 20, 4); c.fillStyle = '#f6f2e6'; c.fillRect(14, -2, 3, 4); c.restore();
+        c.fillStyle = '#2a2a30'; c.fillRect(P(40) - 5, P(14) - 1, 6, 8);
+        c.fillStyle = clear ? '#4a2a2a' : '#e8402e'; c.fillRect(P(40) - 4, P(14), 4, 3); c.fillStyle = clear ? '#7af07a' : '#2a4a2a'; c.fillRect(P(40) - 4, P(14) + 4, 4, 2);
+        c.fillStyle = clear ? 'rgba(120,255,120,0.25)' : 'rgba(255,120,80,0.25)'; c.beginPath(); c.arc(P(40) - 2, P(14) + (clear ? 5 : 1), 6, 0, 7); c.fill();
+      } });
       // the station clock (it keeps time while the Seam is pinned)
       b.ent('prop', { x: 7, y: 2, drawFn: (c, e) => stationClock(c, e.x + 2, e.y + 4, 9, e.game.time + 400, S().state(e.game) === 'flat') });
     },
@@ -19300,59 +19367,118 @@ WAI.courierNotice = courierNotice;
     return [tx, ty];
   };
 
-  // ======================================================================== THE SKI HUT (cell 11 = (3,D) only; required)
-  //   the start: a snowy shelf by the west door; the practice run down it; a kicker at its foot; the run-out east
-  //   the hut itself, east: its porch roof hides the quarter-fold thin spot (dir U: jump up into it; things come
-  //   down out of it); the waxing bench and the register under the porch; a crane and an updraft for the way back
-  //   up (rising through the up-door, or drifting west, over the run, to the start); steps for those without skis
+  // ======================================================================== THE HANGING GORGE (the Ski Hut; cell 11 = (3,D) only; required)
+  // Highlands Reimagined (DEVELOPER_NOTES §74; spec in HIGHLANDS_REIMAGINED.md). The gorge under the Long Slope's
+  // run-out: a deep cut in the mountain with the Ski Club's hut on a shelf halfway up, warm in the blue. Three climbs:
+  //   THE CRACK        the gorge floor (the hatch down) to the hut's shelf: wall jumps up a crack in the rock.
+  //   THE MOBILE       the hut's shelf to the west shelf (the west door): four paper cranes hung on threads over the
+  //                    ice stream, like a mobile, each a little higher and further west. Leap for the first; dash up
+  //                    off it to the next (a dash throws a crane off; catching the next gives the dash back); and
+  //                    again, and again; the last dash lands you on the shelf.
+  //   THE HIGH ARM     the west shelf back east and up to a ledge on the frozen falls: three more cranes, each higher.
+  //                    Jump off the shelf and dash for the first; dash up off each for the next; the last dash lands
+  //                    you on the falls' ledge.
+  //   THE FALLS' WIND  the ledge to the up-door: a crane at the falls, and the cold air coming up the ice carries it,
+  //                    and you, out of the sky door (steer east into it) onto the Long Slope's cliff.
+  //   THE ICICLE FLUE  (optional: the gorge's postmark) from the west shelf, a crane and a thin wind up a flue whose
+  //                    rock teeth hang icicles underneath. The wind won't wait: hold Down to sink while you steer
+  //                    round each tooth (their tops are snow: you can stand on them), let go to rise. The postmark
+  //                    is over the last tooth.
+  // Coming in from above (off the Long Slope's cliff, when the sheet isn't folded for the Seam) you fall past the
+  // frozen falls onto the hut's porch. Falls from the climbs are onto the ice stream (death: back to the nearest of
+  // four checkpoints, a second away), never into a long walk back.
   D.uniques.push('hl_skihut'); D.required.push('hl_skihut');
-  const RUN = [11, 14, 40, 34], KICK = [40, 34, 43, 32.5];
+  const GZ = { crane: [[35, 39.5], [30.5, 36.6], [24.5, 33], [18.5, 29.4]], flueCrane: [9.5, 26.6], high: [[24.5, 25.8], [30.5, 22.2], [36.5, 18.6]], falls: [39, 17], fallsCrane: [45, 15.5] };
+  WAI.GORGE = GZ;
   ROOM_DEFS.hl_skihut = {
-    id: 'hl_skihut', name: 'The Ski Hut', short: 'Ski Hut', subtitle: 'The Highlands', theme: 'highland', tileStyle: () => 'snow',
-    W: 64, H: 40, doorSides: ['L', 'U', 'D'], avoidCells: only(11), spawn: { x: 6, y: 14 },
+    id: 'hl_skihut', name: 'The Hanging Gorge', short: 'Hanging Gorge', subtitle: 'The Highlands', theme: 'highland', tileStyle: () => 'snow',
+    W: 64, H: 64, doorSides: ['L', 'U', 'D'], avoidCells: only(11), spawn: { x: 56, y: 44 },
     build(b) {
-      b.shell(); b.fill(0, 36, 64, 4);
-      b.door('L', 9, 13); b.fill(0, 14, 11, 22);                    // the start, by the west door
-      b.door('U', 58, 61);                                          // up (to the Long Slope's hatch, when it's there)
-      b.door('D', 46, 49); b.clear(46, 36, 4, 3); b.plat(46, 36, 4);   // down
-      WAI.rampBody(b, ...RUN, 36); WAI.rampBody(b, ...KICK, 36);
-      b.ent('ramp', { x0: RUN[0], y0: RUN[1], x1: RUN[2], y1: RUN[3] });
-      b.ent('ramp', { x0: KICK[0], y0: KICK[1], x1: KICK[2], y1: KICK[3] });   // the kicker
-      // the steps (for anyone, skis or not): the kicker, up to a ledge, and on up to the up-door
-      for (const [x, y, w] of [[46, 30, 4], [50, 27, 5], [55, 24, 3], [58, 21, 4], [54, 18, 3], [58, 15, 4], [54, 12, 3], [58, 9, 4], [54, 6, 3], [58, 3, 4]]) b.plat(x, y, w);
-      // the hut's porch roof, and under it the quarter-fold thin spot (on the Col's rock face, opposite corner)
-      b.fill(50, 31, 8, 2); b.clear(52, 32, 2, 1);
-      b.ent('fold', { id: 'hut_q', sheet: 'Q', to: Object.assign((A, g) => WAI.Survey.thin('Q', 4, 'highcol', 'col_quarter')(A, g), { spec: { cell: 4, roomId: 'highcol', mouth: 'col_quarter' } }), x: 52, y: 32, len: 2, dir: 'U', depth: 2 });
-      // the way back up: a crane by the hut, and an updraft by the up-door (it lifts a crane and its rider to the top)
-      b.ent('crane', { id: 'hutroost', x: 48, y: 34 });   // (out of the kicker's flight: a skier would catch it in the air)
-      b.ent('draft', { x: 58, y: 1, w: 4, h: 34 });
-      b.ent('checkpoint', { x: 6, y: 14 });
-      b.ent('sign', { x: 56, y: 33, w: 2, h: 3, look: 'none', title: 'The waxing bench',
+      b.shell();
+      b.fill(0, 60, 64, 4);                                          // the gorge's floor
+      b.spikes(2, 59, 30);                                           // the ice stream (west): what a fall lands on
+      b.fill(32, 48, 5, 12);                                         // the crack's west side (a pillar)
+      b.fill(41, 44, 21, 16);                                        // the hut's shelf (east)
+      b.fill(0, 28, 15, 4);                                          // the west shelf, by the west door
+      // the icicle flue: its east wall, and three rock teeth, snow on top, icicles underneath
+      b.fill(16, 0, 2, 24);
+      for (const [x, y, w] of [[2, 20, 7], [9, 14, 7], [2, 7, 7]]) { b.fill(x, y, w, 2); b.spikes(x, y + 2, w, 'D'); }
+      // the hut's porch roof (the quarter-fold thin spot under it); the frozen falls' ledge
+      b.fill(46, 39, 8, 2); b.clear(48, 40, 2, 1);
+      b.fill(GZ.falls[0], GZ.falls[1], 4, 1); b.spikes(GZ.falls[0], GZ.falls[1] + 1, 4, 'D');
+      b.door('L', 23, 27); b.door('U', 51, 54); b.door('D', 37, 40); b.clear(37, 60, 4, 1); b.plat(37, 60, 4);
+      b.ent('fold', { id: 'hut_q', sheet: 'Q', to: Object.assign((A, g) => WAI.Survey.thin('Q', 4, 'highcol', 'col_quarter')(A, g), { spec: { cell: 4, roomId: 'highcol', mouth: 'col_quarter' } }), x: 48, y: 40, len: 2, dir: 'U', depth: 2 });
+      GZ.crane.forEach(([x, y], k) => b.ent('crane', { id: 'gz_' + (k + 1), x, y }));
+      GZ.high.forEach(([x, y], k) => b.ent('crane', { id: 'gz_hi' + (k + 1), x, y }));   // (the mobile's high arm, back east to the falls)
+      b.ent('crane', { id: 'gz_flue', x: GZ.flueCrane[0], y: GZ.flueCrane[1] });
+      b.ent('draft', { x: 2, y: -3, w: 14, h: 27, paperOnly: true });   // (from just above the shelf: jump up into it)
+      b.ent('stamp', { id: 'gorge', x: 5.5, y: 4.6, color: '#3a6ab0' });   // (at the top of the flue, standing on the last tooth)
+      b.ent('crane', { id: 'gz_falls', x: GZ.fallsCrane[0], y: GZ.fallsCrane[1] });
+      b.ent('draft', { x: 44, y: -3, w: 12, h: 19, paperOnly: true });   // the falls' own wind, up to the sky door
+      b.ent('checkpoint', { x: 56, y: 44 }); b.ent('checkpoint', { x: 5, y: 28 }); b.ent('checkpoint', { x: 38.5, y: 60 }); b.ent('checkpoint', { x: 40.5, y: 17 });
+      b.ent('sign', { x: 58, y: 41, w: 2, h: 3, look: 'none', title: 'The waxing bench',
         text: 'A bench scarred with irons, a tin of wax gone hard, a cork, a scraper.\n\nChalked on the wall above it: "warm wax for cold snow. cold for warm. none for paper."' });
-      b.ent('sign', { x: 50, y: 33, w: 2, h: 3, look: 'board', title: 'The Ski Club register',
+      b.ent('sign', { x: 44, y: 41, w: 2, h: 3, look: 'board', title: 'The Ski Club register',
         text: g => {
           const me = g.save.skis ? `\n\n${'—'.repeat(3)}\nThe last line is in your own handwriting. The date is tonight's. You don't remember writing it.` : `\n\n${'—'.repeat(3)}\nThe last line is in your own handwriting. It says "back for my skis". You don't remember writing it.`;
           return 'SKI CLUB · MEMBERS PRESENT\n\nThe Foldkeeper (with clips)\nThe Lodge, all of them, "for the snow"\nSomebody from the Lower Station, crossed out' + me;
         } });
-      b.ent('sign', { x: 13, y: 11, w: 2, h: 3, look: 'sign', title: 'PRACTICE RUN', text: 'PRACTICE RUN\n\nSkis only. Walkers mind the deep snow.' });
+      b.ent('sign', { x: 6, y: 25, w: 2, h: 3, look: 'none', title: 'Scratched by the west door',
+        text: 'Up the flue: a bird and the wind. The wind does not wait. Down holds it.' });
       fn(b, c => {
-        // the hut: timber walls under the porch, a window, a stove pipe; skis stood against the wall
-        c.fillStyle = '#6a4630'; c.fillRect(P(51), P(26), P(13), P(10)); c.fillStyle = '#7e5638'; for (let y = 27; y < 36; y += 2) c.fillRect(P(51), P(y), P(13), 1);
-        c.fillStyle = '#4a2e1e'; c.beginPath(); c.moveTo(P(50), P(26)); c.lineTo(P(57.5), P(21)); c.lineTo(P(64), P(26)); c.fill();
-        c.fillStyle = '#f2d870'; c.fillRect(P(60), P(28), P(2), P(2)); c.fillStyle = '#3a2a1a'; c.fillRect(P(61), P(28), 1, P(2));
-        c.fillStyle = '#4a4a54'; c.fillRect(P(53), P(18), 3, P(4));
-        for (const [x, col] of [[P(52), '#c8402e'], [P(52) + 4, '#3a6ab0']]) { c.fillStyle = col; c.fillRect(x, P(29), 2, P(6) - 2); c.fillRect(x - 1, P(29) - 2, 2, 2); }
-        c.fillStyle = 'rgba(255,255,255,0.4)'; c.fillRect(P(52), P(31), P(9), 1);
-        // flags along the run
-        for (const [x, y, col] of [[18, 18.5, '#c8402e'], [26, 23.8, '#3a6ab0'], [34, 29, '#c8402e']]) { c.fillStyle = col; c.fillRect(P(x), P(y) - 14, 2, 14); c.fillRect(P(x) + 2, P(y) - 14, 6, 4); }
-        // the sign over the porch
-        c.fillStyle = '#f2ead6'; c.fillRect(P(52), P(23) + 2, P(8), 7); c.fillStyle = '#3a2a1a'; c.font = 'bold 5px Georgia, serif'; c.fillText('SKI CLUB', P(52) + 9, P(23) + 7);
+        // the gorge's far wall: rock, close behind, the sky only a slice at the rim; blue in the depths, mist low down
+        const g0 = c.createLinearGradient(0, 0, 0, P(64)); g0.addColorStop(0, '#9aa8bc'); g0.addColorStop(0.45, '#7a8aa4'); g0.addColorStop(1, '#4a5a78');
+        c.fillStyle = g0; c.fillRect(0, P(3), P(64), P(61));
+        const sky = c.createLinearGradient(0, 0, 0, P(6)); sky.addColorStop(0, '#dce6f2'); sky.addColorStop(1, 'rgba(154,168,188,0)'); c.fillStyle = sky; c.fillRect(0, 0, P(64), P(6));
+        // the rock's strata and cracks, creased like old paper
+        for (let k = 0; k < 18; k++) { const y = P(4 + k * 3.4) + (k * 7) % 5; c.fillStyle = 'rgba(40,48,70,0.18)'; c.fillRect(0, y, P(64), 1); c.fillStyle = 'rgba(255,255,255,0.08)'; c.fillRect(0, y + 1, P(64), 1); }
+        c.strokeStyle = 'rgba(30,38,58,0.3)'; c.lineWidth = 1;
+        for (const [x0, y0, x1, y1] of [[24, 6, 21, 22], [30, 40, 34, 58], [12, 36, 8, 52], [44, 20, 47, 30], [20, 46, 26, 56]]) { c.beginPath(); c.moveTo(P(x0), P(y0)); c.lineTo(P((x0 + x1) / 2) + 5, P((y0 + y1) / 2)); c.lineTo(P(x1), P(y1)); c.stroke(); }
+        // the frozen waterfall on the east wall (it comes over the Long Slope's cliff, up through the sky door)
+        // the frozen waterfall: from a notch in the rim down the east wall behind the hut, in ribbons of ice
+        for (let k = 0; k < 7; k++) { const x = P(50) + k * 9, w = 5 + (k % 3) * 2; c.fillStyle = k % 2 ? 'rgba(220,238,252,0.75)' : 'rgba(190,220,246,0.75)'; c.fillRect(x, 0, w, P(39) - (k % 3) * 6); c.fillStyle = 'rgba(255,255,255,0.6)'; c.fillRect(x + 1, 0, 1, P(36)); }
+        // mist over the ice stream
+        for (let k = 0; k < 5; k++) { c.fillStyle = 'rgba(240,246,252,0.25)'; c.beginPath(); c.ellipse(P(4 + k * 7), P(58), P(6), P(1.6), 0, 0, 7); c.fill(); }
+        // the threads the cranes hang from (they're paper birds on a mobile, strung across the gorge)
+        c.strokeStyle = 'rgba(60,60,80,0.45)'; c.lineWidth = 1;
+        c.beginPath(); c.moveTo(P(12), P(18)); c.quadraticCurveTo(P(26), P(26), P(41), P(30)); c.stroke();
+        for (const [x, y] of GZ.crane) { const ty = P(18) + (P(30) - P(18)) * ((x - 12) / 29) + 2; c.beginPath(); c.moveTo(P(x), ty); c.lineTo(P(x), P(y) - 6); c.stroke(); }
+        c.beginPath(); c.moveTo(P(18), P(4)); c.quadraticCurveTo(P(30), P(10), P(43), P(4)); c.stroke();
+        c.beginPath(); c.moveTo(P(GZ.fallsCrane[0]), P(2)); c.lineTo(P(GZ.fallsCrane[0]), P(GZ.fallsCrane[1]) - 6); c.stroke();
+        for (const [x, y] of GZ.high) { const ty = P(4) + Math.sin(((x - 18) / 25) * Math.PI) * P(3.6); c.beginPath(); c.moveTo(P(x), ty); c.lineTo(P(x), P(y) - 6); c.stroke(); }
+        // the flue: a darker cleft, its rock teeth
+        c.fillStyle = 'rgba(40,52,76,0.22)'; c.fillRect(P(2), 0, P(14), P(28));
+        // the hut: timber walls, a lit window, a stove pipe with a little smoke, skis against the wall, its sign; the porch
+        // awning (snow on its boards: the quarter-fold thin spot is in its underside)
+        c.fillStyle = '#6a4630'; c.fillRect(P(47), P(35), P(14), P(9)); c.fillStyle = '#7e5638'; for (let y = 36; y < 44; y += 2) c.fillRect(P(47), P(y), P(14), 1);
+        c.fillStyle = '#4a2e1e'; c.beginPath(); c.moveTo(P(45), P(35)); c.lineTo(P(54), P(30)); c.lineTo(P(62), P(35)); c.fill();
+        c.fillStyle = '#f2d870'; c.fillRect(P(56), P(37), P(2), P(2)); c.fillStyle = 'rgba(255,220,140,0.25)'; c.beginPath(); c.arc(P(57), P(38), 14, 0, 7); c.fill();
+        c.fillStyle = '#4a4a54'; c.fillRect(P(58), P(28), 3, P(3));
+        for (const [x, col] of [[P(60), '#c8402e'], [P(60) + 4, '#3a6ab0']]) { c.fillStyle = col; c.fillRect(x, P(38), 2, P(6) - 2); c.fillRect(x - 1, P(38) - 2, 2, 2); }
+        c.fillStyle = '#f2ead6'; c.fillRect(P(48), P(33) + 2, P(7), 7); c.fillStyle = '#3a2a1a'; c.font = 'bold 5px Georgia, serif'; c.fillText('SKI CLUB', P(48) + 6, P(33) + 7);
+        c.fillStyle = '#5a3a26'; c.fillRect(P(46), P(41) - 1, 2, P(3) + 1); c.fillRect(P(54) - 2, P(41) - 1, 2, P(3) + 1);   // the awning's posts
+        // the rim, far above: the Long Slope's cliff, where the falls come over (a slice of sky through the sky door)
+        c.fillStyle = 'rgba(255,250,236,0.5)'; c.fillRect(P(2), 0, P(60), 2); c.fillStyle = 'rgba(255,252,240,0.9)'; c.fillRect(P(51), 0, P(4), 3);
       });
+      fn(b, c => {
+        // the ice stream: a blue channel and sharp crystals over its spikes (so nobody takes it for snow)
+        c.fillStyle = '#3a5a8c'; c.fillRect(P(2), P(60) - 2, P(30), 2);
+        for (let x = 2; x < 32; x += 0.5) { const h = 4 + ((x * 6) % 4); c.fillStyle = (x * 2) % 2 ? '#bcd8f4' : '#8ab4e4'; c.beginPath(); c.moveTo(P(x), P(60) - 1); c.lineTo(P(x) + 2, P(60) - 1 - h); c.lineTo(P(x) + 4, P(60) - 1); c.fill(); }
+        // the porch awning's boards and their snow
+        c.fillStyle = '#6a4630'; c.fillRect(P(46), P(39), P(8), P(2)); c.fillStyle = '#7e5638'; c.fillRect(P(46), P(40), P(8), 2);
+        c.fillStyle = '#f4f8fc'; c.fillRect(P(46) - 1, P(39) - 1, P(8) + 2, 3);
+        c.fillStyle = '#2a1a12'; c.fillRect(P(48), P(40), P(2), P(1));
+      }, true);
+      // the hut's smoke and the ice stream's glints (in front of nothing: the back layer, animated)
+      b.ent('prop', { x: 58, y: 26, drawFn: (c, e) => {
+        const t = e.game.time; for (let k = 0; k < 4; k++) { const a = ((t * 0.5 + k / 4) % 1); c.fillStyle = `rgba(230,234,240,${0.45 * (1 - a)})`; c.beginPath(); c.arc(e.x + 1 + Math.sin(t + k) * 3 + a * 6, e.y + 8 - a * 26, 2 + a * 4, 0, 7); c.fill(); }
+      } });
     },
   };
   if (WAI.MAP_ICONS) Object.assign(WAI.MAP_ICONS, {
     hl_skihut: (c, x, y, z) => { c.beginPath(); c.moveTo(x, y + z * 0.5); c.lineTo(x + z * 0.5, y + z * 0.1); c.lineTo(x + z, y + z * 0.5); c.moveTo(x + z * 0.1, y + z); c.lineTo(x + z * 0.9, y + z * 0.75); c.moveTo(x + z * 0.1, y + z * 0.85); c.lineTo(x + z * 0.9, y + z * 0.6); c.stroke(); },
   });
+  WAI.HIGHLAND_STAMPS.push(['gorge', 'The Icicle Flue', '#3a6ab0']);
   // the survey's audit knows the hut's thin spot now (it's built)
   WAI.Survey.SPOTS.push(['hl_skihut', 11, 'hut_q']);
   // the map footer: whether she has skis
