@@ -15,7 +15,7 @@
 <canvas id="game"></canvas>
 <canvas id="ui"></canvas>
 <script>
-const WAI_BUILD = 'build 2026-12-17 · 50b278f';
+const WAI_BUILD = 'build 2026-12-18 · f0c7eb0';
 // ---- src/core.js
 // ============================================================================
 // WORKING AS INTENDED — core: constants, math, RNG, input, audio
@@ -2735,6 +2735,7 @@ const R = {
   },
   drawTile(c, room, tx, ty, t, th) {
     const x = tx * TILE, y = ty * TILE;
+    if (room.def.tileArt && room.def.tileArt(c, room, tx, ty, t, th, x, y)) return;   // (a room that paints its own terrain: the Col)
     const style = (t === T.SOLID || t === T.PHANTOM) && room.def.tileStyle ? room.def.tileStyle(tx, ty) : null;
     if (style === 'glass') {   // the glass of Pete's stage: solid, see-through
       c.fillStyle = 'rgba(150,210,240,0.22)'; c.fillRect(x, y, 8, 8);
@@ -19144,13 +19145,13 @@ WAI.courierNotice = courierNotice;
       if (this.phase === 'nest') {
         this.y = P(this.s.nest[1]) - 8 + Math.sin(this.t * 2) * 0.6;
         if (g.room !== this.room || !p || p.dead || g.mode !== 'play') return;
-        if (!this.s.anywhere && p.x / TILE > 44) return;          // (it goes when she's on this side, where she can see it go)
+        if (!this.s.anywhere && p.x / TILE > (this.s.side || 44)) return;          // (it goes when she's on this side, where she can see it go)
         this.wait -= dt; if (this.wait <= 0) { this.phase = 'out'; this.wp = 0; g.events.emit('migrantOff'); }
         return;
       }
       if (this.phase === 'out') {
-        const [tx, ty] = this.target(OUT);
-        if (this.steer(dt, tx, ty, 62) && ++this.wp >= OUT.length) { this.phase = 'cross'; }
+        const out = this.s.out || OUT, [tx, ty] = this.target(out);
+        if (this.steer(dt, tx, ty, 62) && ++this.wp >= out.length) { this.phase = this.s.out ? 'beyond' : 'cross'; this.wp = 0; }   // (a flight of its own (s.out, s.back): no crease)
         return;
       }
       if (this.phase === 'cross') {   // straight into the rock face, flying flat: a real crossing (folds.js)
@@ -19167,8 +19168,8 @@ WAI.courierNotice = courierNotice;
         return;
       }
       if (this.phase === 'beyond') {
-        const [tx, ty] = this.target(BACK);
-        if (this.steer(dt, tx, ty, this.wp < 2 ? 70 : 95) && ++this.wp >= BACK.length) {
+        const back = this.s.back || BACK, [tx, ty] = this.target(back);
+        if (this.steer(dt, tx, ty, this.wp < 2 ? 70 : 95) && ++this.wp >= back.length) {
           this.cycles++; this.settle(); g.events.emit('migrantHome', this.cycles);
         }
       }
@@ -19484,6 +19485,1091 @@ WAI.courierNotice = courierNotice;
   // the map footer: whether she has skis
   const mf0 = D.mapFooter;
   D.mapFooter = g => { const L = mf0 ? mf0(g) : []; L.push([g.save.skis ? 'Skis: a pair, from the No. 2.' : 'Skis: none yet.', '#6a5a4a']); return L; };
+})();
+
+// ---- src/mountain.js
+// ============================================================================
+// THE MOUNTAIN AWAKENS: the Col, rebuilt as the Highlands' arrival and first ascent (DEVELOPER_NOTES §75;
+// HIGHLANDS_ART_DIRECTION.md, HIGHLANDS_MOUNTAIN_PLAN.md).
+//
+// The Col keeps its id (highcol), its cell ((2,A), the anchor), its door (east, into the drafted grid), No. 10's
+// crease (col_w), its three survey thin spots (col_long, col_short, col_quarter), its crane (colroost), its wild crane
+// (colmig) and nest (save.colNest), its postmark (highcol) and its internal crease pair (col_a, col_b). Everything
+// else is new: one authored room, 256×192 tiles (about four screens across and six high), climbed from the forest at
+// its foot to the railway halt at the snowline.
+//
+//   THE FOLD GATE      (x 0-42, y 176)     the grotto No. 10's crease opens into; the overlook (the reveal)
+//   THE LOOKOUT        (x 0-35, y 148)     the top of the grotto's rock: a crane's nest (optional; crane only)
+//   THE PINEWOOD       (x 43-111, y 184)   the forest floor: the stream, the Grandfather Pine, the old line's bank
+//   THE TRESTLE        (x 112-149, y 178)  the Foothill Line's timber trestle over the gorge, broken in the middle
+//   THE FALLS          (x 112-124)         the waterfall the whole climb goes up beside; the pool, the culvert,
+//                                           the thin spot behind the curtain (col_short), the cave in the spray
+//   THE ROOT STAIR     (x 150-172, y 178→130) a lightning-split pine against the cliff: the chimney, the snag
+//   THE LANTERN TERRACE (x 172-196, y 130) the surveyors' hut; the first long rest
+//   THE SCAFFOLD       (x 176-196, y 130→64) the surveyors' timber scaffold up the buttress, and their hoist
+//   THE SNOWLINE       (x 112-196, y 64)   the traverse west along the buttress's snowy shelf to the frozen head
+//                                           of the falls: cornices that give way, icicles, the view straight down
+//   THE ICE STEP       (x 100-124, y 64→28) up the frozen falls beside the rock
+//   THE HIGH LEDGE     (x 100-200, y 28)   east along the old line's upper track: the broken viaduct
+//   THE HALT           (x 200-255, y 28)   Col Halt: the platform, the waiting room and its letter chute, the
+//                                           ropeway's lower station, the tunnel east (the door)
+// And above it all, in the sky, the mountain itself, and at its summit the High Post with its red lamp: the
+// ropeway from the Halt runs up to it (closed tonight; HIGHLANDS_MOUNTAIN_PLAN.md: the summit's cell and route).
+// ============================================================================
+'use strict';
+
+(() => {
+  const P = v => v * TILE;
+  const COL = ROOM_DEFS.highcol;
+
+  // ------------------------------------------------------------------ the layout (tiles)
+  const C = {
+    W: 256, H: 192,
+    spawn: { x: 6, y: 176 },
+    grotto: [3, 166, 26, 175], overlook: [27, 42, 176], lookout: [0, 35, 148],
+    wood: [43, 111, 184], stream: [76, 80], bank: [92, 111, 178], tunnel: [100, 111, 171, 177],
+    deck: [112, 149, 178], gap: [115, 124], pool: 188, falls: [113, 120, 75], cave: [104, 111, 118, 122],
+    eastBank: [150, 171, 178], trunk: [164, 167, 139, 173], chimney: [168, 171], snagShelf: [169, 171, 133],
+    terrace: [172, 195, 130], hut: [174, 184], face: 196, hoist: [191, 129, 99],
+    landing: [176, 195, 97], topDeck: [176, 195, 64], shelf: [112, 175, 64], slots: [[144, 149], [122, 133]],
+    iceStep: [112, 115, 33, 63], pillar: [116, 121, 33, 58], high: [122, 139, 30], piers: [[147, 149, 30], [155, 157, 32]],
+    halt: [163, 235, 30], deckHalt: [211, 235, 22], chute: [236, 20], door: [22, 29], gallery: [196, 253, 64],
+    summit: { name: 'The High Post', cell: 0 },
+    cps: { gate: [8, 176], wood: [70, 184], bank: [154, 178], terrace: [190, 130], landing: [186, 97], top: [186, 64], traverse: [138, 64], head: [113, 64], ledge: [128, 30], halt: [171, 30] },
+  };
+  WAI.COL = C;
+
+  // ------------------------------------------------------------------ the room
+  Object.assign(COL, {
+    name: 'The Col', short: 'The Col', subtitle: 'The Highlands', theme: 'foothills',
+    W: C.W, H: C.H, spawn: C.spawn,
+  });
+  COL.build = function (b) {
+    const F = (x0, y0, x1, y1, t) => b.fill(x0, y0, x1 - x0 + 1, y1 - y0 + 1, t);
+    const E = (x0, y0, x1, y1) => b.clear(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+    // the room's edges: rock, except the sky (the top) and the tunnel (the door, east)
+    F(0, 0, 1, 191); F(254, 0, 255, 191); F(0, 190, 255, 191);
+
+    // ======================================== THE FOLD GATE: the grotto, the overlook, the Lookout above
+    F(0, 148, 35, 191);
+    E(3, 166, 26, 175);                       // the grotto
+    F(3, 166, 6, 167); F(13, 166, 17, 166);  // its uneven roof
+    F(8, 166, 13, 168); E(10, 168, 11, 168);  // where the roof hangs low: a crack (col_b: the letter box's far end; pinned until the Halt; a jump and a dash up)
+    E(2, 168, 2, 175);                        // No. 10's crease, in the back wall
+    E(27, 168, 35, 175);                      // the grotto's mouth
+    F(36, 176, 42, 189);                      // the overlook's rock
+
+    // ======================================== THE PINEWOOD
+    F(43, 179, 45, 189); F(46, 182, 48, 189); // the rock steps down from the overlook
+    F(43, 184, 111, 189);                     // the forest floor
+    F(58, 182, 64, 183);                      // the Grandfather Pine's roots
+    E(C.stream[0], 185, C.stream[1], 185); b.plat(C.stream[0], 184, C.stream[1] - C.stream[0] + 1);   // the stream; its footbridge
+    F(84, 182, 87, 183); F(88, 180, 91, 183); // the old line's bank, stepped
+    F(92, 178, 111, 189);                     // the bank, and the rails on it
+    // the Grandfather Pine's boughs, up to the foresters' platform in its crown (optional)
+    b.plat(54, 179, 4); b.plat(62, 176, 4); b.plat(54, 173, 4); b.plat(62, 170, 4); b.plat(54, 167, 4); b.plat(62, 164, 4); b.plat(52, 161, 16);
+
+    // ======================================== THE TRESTLE, THE FALLS, THE POOL
+    F(100, 112, 111, 177); E(100, 171, 111, 177);   // the spur the line tunnels through
+    E(104, 118, 111, 122);                    // the cave in the spray, behind the falls (the postmark; a crane only)
+    F(112, C.pool, 149, 189);                 // the pool's bed (shallow: the water is paint)
+    F(112, 178, C.gap[0] - 1, 178);           // the trestle's deck, west of the break...
+    F(C.gap[1] + 1, 178, 149, 178);           // ...and east of it
+    E(111, 182, 111, 187);                    // behind the falls: the thin spot (col_short)
+    F(150, 178, 171, 189);                    // the east bank
+    E(150, 182, 157, 187); E(154, 179, 157, 181);   // the culvert under it, out of the pool, and its shaft
+    F(154, 185, 155, 187); F(156, 182, 157, 187);   // ...its steps up...
+    F(158, 179, 159, 187); E(154, 178, 159, 178); b.plat(154, 178, 6);   // ...and its grating, on the bank
+
+    // ======================================== THE ROOT STAIR
+    F(172, 130, 253, 189);                    // the shoulder of the mountain (the terrace on top)
+    F(C.trunk[0], C.trunk[2], C.trunk[1], C.trunk[3]);   // the split pine's trunk, on its arch of roots (its snag: a ledge)
+    F(C.snagShelf[0], C.snagShelf[2], C.snagShelf[1], C.snagShelf[2]);   // a shelf of rock on the cliff, over the chimney
+    b.plat(168, 158, 4);                      // a bough fallen across the chimney (a rest)
+
+    // ======================================== THE LANTERN TERRACE, THE SCAFFOLD
+    F(196, 64, 253, 129);                     // the buttress
+    // tier one: the timber stair (decks, a step apart), beside the hoist
+    for (let k = 0; k < 10; k++) b.plat(k % 2 ? 178 : 184, 127 - k * 3, 6);
+    b.plat(C.landing[0], C.landing[2], C.landing[1] - C.landing[0] + 1);   // the Pulley Landing
+    // tier two: the surveyors' ladders, half their rungs gone (or the crane, and the wind up the buttress)
+    for (let k = 0; k < 5; k++) b.plat(k % 2 ? 188 : 181, 91 - k * 6, 4);
+    b.plat(C.topDeck[0], C.topDeck[2], C.topDeck[1] - C.topDeck[0] + 1);   // the top deck
+
+    // ======================================== THE SNOWLINE: the traverse west, to the head of the falls
+    F(112, 64, 175, 74);                      // the shelf (snow over rock)
+    for (const [a, z] of C.slots) { E(a, 64, z, 68); b.spikes(a, 69, z - a + 1, 'U'); }   // two crevasses, ice in their throats
+    F(130, 52, 175, 55);                      // the overhang above the traverse...
+    b.spikes(132, 56, 10, 'D'); b.spikes(150, 56, 10, 'D'); b.spikes(166, 56, 10, 'D');   // ...hung with icicles
+    // a cornice across the western crevasse: it gives way under her
+    for (let x = C.slots[1][0]; x <= C.slots[1][1]; x += 2) b.ent('crumble', { x, y: 64, w: 2, h: 1, look: 'cornice' });
+
+    // ======================================== THE ICE STEP: up the frozen falls
+    F(100, 30, 111, 63);                      // the rock beside the falls
+    E(101, 30, 102, 30);                      // a worn dip on its top, at the far west end of the high ledge (col_quarter)
+    F(C.pillar[0], C.pillar[2], C.pillar[1], C.pillar[3]);   // the frozen cascade (you walk in under its broken foot)
+
+    // ======================================== THE HIGH LEDGE, THE VIADUCT, THE HALT
+    F(122, 30, 139, 31); F(122, 32, 129, 51); // the upper track's ledge, and its rock
+    for (const [a, z, y] of C.piers) F(a, y, z, 51);   // the viaduct's piers (its spans fell long ago)
+    F(163, 30, 253, 51);                      // the Halt's rock
+    b.spikes(130, 51, 33, 'U');               // the frozen gully under the viaduct's fallen spans (ice on the overhang's top)
+    F(211, 22, 235, 22);                      // the ropeway deck...
+    b.plat(200, 27, 9); b.plat(205, 24, 6);   // ...and its steps
+    F(236, 0, 253, 21);                       // the rock over the tunnel
+    E(C.chute[0], C.chute[1], C.chute[0], C.chute[1] + 1);   // the letter box in the rock at the deck's end (col_a)
+    b.door('R', C.door[0], C.door[1]);
+    E(253, 56, 253, 63);                      // the end of the gallery under the Halt: a worn place (col_long)
+
+    // ======================================== folds
+    b.ent('fold', { id: 'col_w', pair: 'no10', room: 'no10', x: 2, y: 168, len: 8, dir: 'L', depth: 2 });
+    const halted = (r, g) => !!g.save.colHalt;
+    b.ent('fold', { id: 'col_a', pair: 'col_b', x: C.chute[0], y: C.chute[1], len: 2, dir: 'R', depth: 3, when: halted });
+    b.ent('fold', { id: 'col_b', pair: 'col_a', x: 10, y: 168, len: 2, dir: 'U', depth: 3, when: halted });
+    const thin = WAI.Survey.thin;
+    b.ent('fold', { id: 'col_long', sheet: 'I', to: Object.assign(thin('I', 7, 'hl_slope', 'sl_long'), { spec: { cell: 7, roomId: 'hl_slope', mouth: 'sl_long' } }), x: 253, y: 56, len: 8, dir: 'R', depth: 7 });
+    b.ent('fold', { id: 'col_short', sheet: 'II', to: Object.assign(thin('II', 8, 'hl_station', 'st_short'), { spec: { cell: 8, roomId: 'hl_station', mouth: 'st_short' } }), x: 111, y: 182, len: 6, dir: 'L', depth: 6 });
+    b.ent('fold', { id: 'col_quarter', sheet: 'Q', flip: true, to: Object.assign(thin('Q', 11, 'hl_skihut', 'hut_q'), { spec: { cell: 11, roomId: 'hl_skihut', mouth: 'hut_q' } }), x: 101, y: 30, len: 2, dir: 'D', depth: 4 });
+
+    // ======================================== cranes and winds
+    b.ent('crane', { id: 'colroost', x: 40, y: 174 });                       // on the overlook's fence post
+    b.ent('draft', { x: 36, y: 132, w: 8, h: 43, paperOnly: true });          // the warm air up out of the valley
+    b.ent('migrant', { id: 'colmig', nest: [10, 148], every: 9, first: 4, side: 70,
+      out: [[18, 140], [32, 137], [50, 146], [72, 156], [92, 150]], back: [[104, 134], [84, 118], [54, 122], [28, 134], [12, 146.6]] });
+    b.ent('crane', { id: 'colspray', x: 128, y: 185.5 });                      // in the pool
+    b.ent('draft', { x: 115, y: 117, w: 10, h: 70, paperOnly: true });       // the falls' spray, up through the broken span
+    b.ent('crane', { id: 'colwind', x: 177.5, y: 95 });                          // on the Pulley Landing's derrick
+    b.ent('draft', { x: 188, y: 58, w: 7, h: 38, paperOnly: true });          // the wind up the buttress
+    b.ent('mover', { x: C.hoist[0], y: C.hoist[1], w: 3, h: 1, path: [[C.hoist[0], C.hoist[1]], [C.hoist[0], C.hoist[2]]], speed: 40, pause: 1.4, gap: 1.2, loop: true, oneWay: true, look: 'basket', id: 'hoist' });   // (it only ever goes up; it's let down out of sight: it never comes down on anyone)
+
+    // ======================================== checkpoints
+    for (const k in C.cps) b.ent('checkpoint', { x: C.cps[k][0], y: C.cps[k][1] });
+
+    // ======================================== what people left: notices, a log, a timetable, a label, a note
+    const sign = (x, y, look, title, text, w = 2, h = 2) => b.ent('sign', { x, y: y - h, w, h, look, title, text });
+    sign(33, 176, 'plaque', 'A survey mark', 'BENCH MARK · STATION 1\nFOOTHILL LINE SURVEY\n\nUnder it, scratched into the rock, a column of heights for the summit, one a year. Each one is a little more than the last.');
+    sign(108, 178, 'sign', 'A notice', 'FOOTHILL LINE\n\nThe span over the falls was carried off in the thaw. Passengers for Col Halt: by the surveyors\' path, from the east bank.\n\n(The surveyors\' path is a tree, a ladder and a wall.)');
+    sign(167, 178, 'none', 'The old tunnel', 'LINE CLOSED\n\nA board nailed across the mouth. Behind it the rock has come down to meet the board halfway, as if it had read the notice.', 4, 6);
+    sign(184, 130, 'book', 'The surveyors\' log', 'Day 3. Instrument set up on the terrace. Summit sighted, height taken.\nDay 9. Height taken again. It is more.\nDay 22. We have stopped writing the height down. F. says the mountain isn\'t growing: the paper is. It unfolds a little every night, like a letter someone keeps rereading.\nDay 23. F. has gone up to the High Post to ask.');
+    sign(248, 64, 'note', 'Pencilled on the rock', 'Thin here.\n(Long-ways.)\n\n— F.');
+    sign(14, 148, 'none', 'A cairn', 'Stones stacked by someone who meant to come back. On top, folded small:\n\n"For the cranes. They have always known the short way across. I only followed one.\n\n— F."', 2, 2);
+    sign(192, 30, 'board', 'The timetable', 'COL HALT\n\nUp trains: —\nDown trains: —\n\nROPEWAY TO THE HIGH POST\nRuns when the lamp is lit.\n\n(The lamp is lit.)', 3, 3);
+    sign(215, 22, 'none', 'The ropeway\'s cabin', 'Chained to the deck. A luggage label on the chain, in a careful hand:\n\nNOT TONIGHT.\n\n— The High Post', 3, 3);
+    sign(107, 30, 'none', 'A bench', 'SURVEY STATION 9\n\nCarved into the seat: "Sit a while. Look down. You came all that way."', 3, 2);
+    sign(233, 22, 'plaque', 'A brass plate', 'LETTERS FOR THE VALLEY\n\nPost here. They go down faster than you\'d think.');
+
+    // ======================================== the postmark, the nest, the Halt
+    b.ent('stamp', { id: 'highcol', x: 106, y: 121.5, color: '#5a7a9a' });
+    b.ent('zone', { x: 163, y: 22, w: 40, h: 8, onEnter: (r, g) => arriveHalt(r, g) });
+    b.ent('zone', { x: 6, y: 140, w: 10, h: 8, onEnter: (r, g) => findNest(r, g) });
+  };
+  COL.doorSides = ['R'];
+
+  // ------------------------------------------------------------------ the Halt: reached
+  function arriveHalt(r, g) {
+    if (g.save.colHalt) return;
+    g.save.colHalt = g.day || 1; g.writeSave();
+    Audio.sfx('chime'); g.toast('COL HALT', 'The line goes on east. The ropeway goes up.', 3.4);
+    g.events.emit('colHalt');
+  }
+  function findNest(r, g) {
+    if (g.save.colNest) return;
+    g.save.colNest = g.day || 1; g.writeSave(); Audio.sfx('chime'); g.toast('A crane\'s nest', 'Up on the gate\'s rock, where only a crane could set you down.', 3);
+    g.events.emit('colNest');
+  }
+
+
+  // ------------------------------------------------------------------ THE REVEAL, AND THE CAMERA
+  // The first time she comes through No. 10's crease, the view starts on her, rises slowly the whole height of the
+  // room to the summit and its lamp, holds, and comes back down; then she has control. Any of jump, dash or use cuts
+  // it short. Later arrivals through the crease get a short glance up instead (also skippable).
+  const ev0 = Game.prototype.wireEvents;
+  Game.prototype.wireEvents = function () {
+    ev0.call(this);
+    this.events.on('folded', (ia, ib, r0, R2) => { if (ib === 'col_w' && R2 && R2.id === 'highcol') startReveal(R2, this); });
+  };
+  function startReveal(room, g) {
+    const full = !g.save.colReveal;
+    room.state.reveal = { t: 0, full, y0: null, rise: full ? 3.0 : 1.1, hold: full ? 1.7 : 0.5, back: full ? 1.4 : 0.9, wait: full ? 0.5 : 0.2, toast: full && g._colToast };
+    g._colToast = null;
+    if (full) g.cutscene = { kind: 'colReveal' };   // (the first time only: later, a glance up that never takes her controls)
+  }
+  const oe0 = COL.onEnter;
+  COL.onEnter = function (r, g, prev) {
+    if (!g.save.highlands) {   // (the first arrival's card waits for the top of the reveal, when there is one)
+      const t0 = g.toast; let held = null; g.toast = (...a) => { held = a; };
+      try { oe0.call(this, r, g, prev); } finally { g.toast = t0; }
+      if (held) { g._colToast = held; setTimeout(() => { if (g._colToast === held && !(r.state.reveal)) { g._colToast = null; g.toast(...held); } }, 0); }
+    } else oe0.call(this, r, g, prev);
+  };
+  // (leaving the Col, or a new room for any reason, ends a reveal that was running: it never follows her anywhere)
+  const er0 = Game.prototype.enterRoom;
+  Game.prototype.enterRoom = function (room, ...rest) {
+    if (this.cutscene && this.cutscene.kind === 'colReveal' && (!room || room.id !== 'highcol')) this.cutscene = null;
+    if (this.room && this.room.id === 'highcol' && this.room !== room && this.room.state) this.room.state.reveal = null;
+    return er0.call(this, room, ...rest);
+  };
+  function revealPhase(R) { const a = R.wait, b = a + R.rise, c = b + R.hold, d = c + R.back; return { a, b, c, d }; }
+  const u0 = COL.update;
+  COL.update = function (room, dt, g) {
+    if (u0) u0.call(this, room, dt, g);
+    const R = room.state.reveal; if (!R) return;
+    if (g.room !== room || g.player.dead) { room.state.reveal = null; if (g.cutscene && g.cutscene.kind === 'colReveal') g.cutscene = null; return; }
+    R.t += dt;
+    const ph = revealPhase(R);
+    if (!R.full && (Input.down.left || Input.down.right || Input.down.jump || Input.down.dash || Input.down.up || Input.down.down)) { room.state.reveal = null; return; }   // (the glance: any move ends it)
+    if (R.t > 0.35 && R.t < ph.c && (Input.pressed.jump || Input.pressed.dash || Input.pressed.interact)) {   // skip: straight to the way back
+      R.t = ph.c + R.back * 0.5; if (R.toast) { g.toast(...R.toast); R.toast = null; }
+    }
+    if (R.toast && R.t >= ph.b) { g.toast(...R.toast); R.toast = null; }
+    if (R.t >= ph.d) { room.state.reveal = null; if (g.cutscene && g.cutscene.kind === 'colReveal') g.cutscene = null; if (!g.save.colReveal) { g.save.colReveal = g.day || 1; g.writeSave(); } }
+  };
+  COL.camera = function (room, g, tx, ty) {
+    const p = g.player, st = room.state.cam || (room.state.cam = { ly: 0, t: g.time }), dt = clamp(g.time - st.t, 0, 0.1); st.t = g.time;
+    const R = room.state.reveal;
+    if (R) {
+      if (R.y0 === null) R.y0 = ty;
+      const ph = revealPhase(R), top = R.full ? 0 : R.y0 - P(60);
+      let k = 0;
+      if (R.t < ph.a) k = 0; else if (R.t < ph.b) k = ease((R.t - ph.a) / R.rise); else if (R.t < ph.c) k = 1; else k = 1 - ease(clamp((R.t - ph.c) / R.back, 0, 1));
+      return [tx, R.y0 + (top - R.y0) * k];
+    }
+    // look-ahead: a little up while she climbs (wall, crane rising, a jump up), down when she drops fast;
+    // and at three places, standing still, the view leans to show what's there
+    let want = 0;
+    const climbing = !p.onGround && (p.vy < -40 || (p.wallDir && p.wallDir() && p.vy < 60) || (g.heldCrane && p.vy < 0));
+    if (climbing) want = -34; else if (!p.onGround && p.vy > 150) want = 46;
+    st.still = (p.onGround && Math.abs(p.vx) < 4) ? (st.still || 0) + dt : 0;
+    if (st.still > 0.9) {
+      const x = p.cx / TILE, y = (p.y + p.h) / TILE;
+      if (x > 27 && x < 43 && Math.abs(y - 176) < 1) want = -90;            // the overlook: the mountain above
+      else if (x > 161 && x < 172 && Math.abs(y - 30) < 1) want = 110;      // the Halt's west end: everything below
+      else if (x > 111 && x < 122 && Math.abs(y - 64) < 1) want = 96;       // the head of the falls: straight down
+      else if (x > 102.5 && x < 111 && Math.abs(y - 30) < 1 && st.still > 1.6) want = P(150);   // the Eyrie: the whole climb, slowly, all the way down to the wood
+      else if (x > 172 && x < 196 && Math.abs(y - 130) < 1) want = -40;     // the terrace: the scaffold above
+    }
+    st.ly += (want - st.ly) * (1 - Math.pow(Math.abs(want - st.ly) > 200 && want > st.ly ? 0.62 : 0.12, dt));   // (a long look down goes slowly; coming back is quick)
+    return [tx, ty + st.ly];
+  };
+
+
+  // ------------------------------------------------------------------ SAVES (DEVELOPER_NOTES §75)
+  // Everything a save knew about the Col keeps its meaning: the room's id, its cell, its postmark (stampsEver.highcol),
+  // the nest (colNest), the first arrival (highlands). New: colHalt (the Halt reached; it opens the letter box) and
+  // colReveal (the reveal seen). A night suspended inside the OLD Col (its coordinates are the old 120×60 room's, which
+  // mean nothing here) resumes at the Fold Gate, just inside No. 10's crease; snapshots taken now carry colLayout: 2.
+  const sn0 = Game.prototype.suspendSnapshot;
+  Game.prototype.suspendSnapshot = function () { const s = sn0.call(this); if (s) s.colLayout = 2; return s; };
+  const rs0 = Game.prototype.resumeSuspended;
+  Game.prototype.resumeSuspended = function () {
+    const s = this.save && this.save.suspend;
+    if (s && s.at && (s.colLayout | 0) < 2 && s.at.district === 'highlands' && s.worlds && s.worlds.highlands && s.worlds.highlands.grid && s.worlds.highlands.grid[s.at.index] === 'highcol') {
+      s.at = Object.assign({}, s.at, { x: C.cps.gate[0] * TILE, y: C.cps.gate[1] * TILE - 11 }); s.colMigrated = true;
+    }
+    if (s && (s.colLayout | 0) < 2 && s.rooms && s.worlds && s.worlds.highlands && s.worlds.highlands.grid) s.worlds.highlands.grid.forEach((id, i) => { if (id === 'highcol') delete s.rooms['highlands:' + i]; });   // (the old Col's loose state)
+    const ok = rs0.call(this);
+    // (a night resumed in the Col by someone who has never seen the reveal: an old save that was here before, say)
+    if (ok && this.room && this.room.id === 'highcol' && !this.save.colReveal) startReveal(this.room, this);
+    return ok;
+  };
+
+})();
+
+// ---- src/mountain_art.js
+// ============================================================================
+// THE MOUNTAIN AWAKENS: how the Col looks (HIGHLANDS_ART_DIRECTION.md). Golden afternoon on the mountain: the sun
+// low in the west, the forest in cool shadow, the snow lit peach on the high faces. Paper over rock.
+//
+//   the sky and the mountain (screen space, parallax: the summit 0.18 of the camera, the ridges 0.3 and 0.45)
+//   the terrain (tileArt: rock that cools and greys with height; moss, then scree and lichen, then snow on top)
+//   the back (paintBack, cached: the forest, the gorge's wall, the railway, the hut, the scaffold, the Halt)
+//   the live layers (drawMid: the falls, the stream; drawOver: the pool, spray, sunbeams, lamps, grass, birds)
+// ============================================================================
+'use strict';
+
+(() => {
+  const C = WAI.COL, COL = ROOM_DEFS.highcol, TL = TILE;
+  const P = v => v * TL;
+
+  // ------------------------------------------------------------------ noise and colour
+  const sm = t => t * t * (3 - 2 * t);
+  function vn(x, y, s) {   // smooth value noise, 0..1
+    const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = sm(xf), v = sm(yf);
+    const a = hash2(xi, yi, s), b = hash2(xi + 1, yi, s), c = hash2(xi, yi + 1, s), d = hash2(xi + 1, yi + 1, s);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  }
+  function fbm(x, y, s, o = 4) { let t = 0, a = 0.5, f = 1, n = 0; for (let i = 0; i < o; i++) { t += vn(x * f, y * f, s + i * 17) * a; n += a; a *= 0.5; f *= 2.03; } return t / n; }
+  const rgb = h => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+  const mixA = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  const css = (a, al) => al === undefined ? `rgb(${a[0] | 0},${a[1] | 0},${a[2] | 0})` : `rgba(${a[0] | 0},${a[1] | 0},${a[2] | 0},${al})`;
+  const shade = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+  const sstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  WAI.MTN = { vn, fbm, rgb, mixA, css, shade, sstep };
+
+  // how high a row is, 0 (the forest floor) .. 1 (the Halt)
+  const alt = ty => clamp((158 - ty) / 128, 0, 1);
+  // the rock, by height: warm brown-grey in the forest, cool grey at the snowline, blue-grey at the top
+  const ROCK = [rgb('#6b6258'), rgb('#6c6e72'), rgb('#6a7488')];
+  const rockAt = (t) => t < 0.5 ? mixA(ROCK[0], ROCK[1], t / 0.5) : mixA(ROCK[1], ROCK[2], (t - 0.5) / 0.5);
+  // what lies on top of the rock: moss, scree with lichen, snow (with a little noise in where the snow starts)
+  const capKind = (tx, ty) => { const t = alt(ty) + (vn(tx * 0.21, ty * 0.13, 5) - 0.5) * 0.22; return t < 0.36 ? 'moss' : t < 0.6 ? 'scree' : 'snow'; };
+  WAI.MTN.alt = alt; WAI.MTN.capKind = capKind;
+
+  // ------------------------------------------------------------------ what each tile is made of
+  const inR = (tx, ty, x0, y0, x1, y1) => tx >= x0 && tx <= x1 && ty >= y0 && ty <= y1;
+  function material(tx, ty) {
+    if (inR(tx, ty, C.trunk[0], C.trunk[2], C.trunk[1], C.trunk[3])) return 'bark';
+    if (inR(tx, ty, C.pillar[0], C.pillar[2], C.pillar[1], C.pillar[3])) return 'ice';
+    if (inR(tx, ty, 112, 64, 121, 66)) return 'icecap';
+    for (const [a, z, y] of C.piers) if (inR(tx, ty, a, y, z, 51)) return 'masonry';
+    if (ty === 178 && tx >= 112 && tx <= 149) return 'deck';
+    if (inR(tx, ty, C.deckHalt[0], 22, C.deckHalt[1], 22)) return 'boards';
+    if (inR(tx, ty, C.halt[0], 30, C.halt[1], 31)) return 'platform';
+    if (inR(tx, ty, 236, 0, 253, 21)) return 'portal';
+    return 'rock';
+  }
+  function plank(tx, ty) {   // what a jump-through is
+    if (inR(tx, ty, 50, 160, 69, 180) || (ty === 158 && tx >= 168 && tx <= 171)) return 'bough';
+    if (ty === 184 && tx >= C.stream[0] && tx <= C.stream[1]) return 'bridge';
+    if (ty === 178 && tx >= 154 && tx <= 159) return 'grating';
+    if (inR(tx, ty, 181, 67, 191, 91) && ty !== 64) return 'rung';
+    return 'timber';
+  }
+
+  // ------------------------------------------------------------------ the terrain
+  const SOLIDISH = t => t === T.SOLID || t === T.PHANTOM || t === T.PLUG;
+  const S = (room, x, y) => (x < 0 || y < 0 || x >= room.W || y >= room.H) ? true : SOLIDISH(room.tiles[y * room.W + x]);
+  // how far in from the open air a tile is (0: on the surface .. 4: deep in the mountain)
+  function depthIn(room, tx, ty) {
+    for (let d = 1; d <= 4; d++) for (let j = -d; j <= d; j++) for (let i = -d; i <= d; i++) {
+      if (Math.max(Math.abs(i), Math.abs(j)) !== d) continue;
+      if (!S(room, tx + i, ty + j)) return d - 1;
+    }
+    return 4;
+  }
+  const strataOff = tx => Math.floor(vn(tx * 0.09, 3.3, 11) * 9 + vn(tx * 0.31, 7.1, 12) * 3);
+
+  COL.tileArt = function (c, room, tx, ty, t, th, x, y) {
+    if ((tx < 2 || tx > 253) && ty < 148 && !(tx > 253 && ty > 21)) return true;   // (the room's sky edges: there for her to bump into, never drawn)
+    if (t === T.ONEWAY) { drawPlank(c, room, tx, ty, x, y); return true; }
+    if (t >= T.SPIKE_U && t <= T.SPIKE_R) { drawIce(c, room, tx, ty, t, x, y); return true; }
+    if (!(t === T.SOLID || t === T.PHANTOM || t === T.PLUG)) return false;
+    const m = material(tx, ty), up = S(room, tx, ty - 1), dn = S(room, tx, ty + 1), lf = S(room, tx - 1, ty), rt = S(room, tx + 1, ty);
+    const a = alt(ty), n = hash2(tx, ty, 3);
+    if (m === 'bark') {   // the split pine: furrowed bark, lit on its west side
+      const base = rgb('#5b4030');
+      c.fillStyle = css(base); c.fillRect(x, y, 8, 8);
+      for (let i = 0; i < 8; i++) { const k = (tx - C.trunk[0]) * 8 + i, f = vn(k * 0.7, (ty * 8) * 0.06, 31); c.fillStyle = css(shade(base, 0.7 + f * 0.6)); c.fillRect(x + i, y, 1, 8); }
+      c.fillStyle = 'rgba(30,18,10,0.5)'; for (let i = 0; i < 2; i++) { const xx = x + ((hash2(tx, ty, 40 + i) * 7) | 0); c.fillRect(xx, y + ((hash2(ty, tx, i) * 4) | 0), 1, 4); }
+      if (tx === C.trunk[0]) { c.fillStyle = 'rgba(255,214,150,0.35)'; c.fillRect(x, y, 2, 8); }
+      if (tx === C.trunk[1]) { c.fillStyle = 'rgba(20,12,8,0.45)'; c.fillRect(x + 6, y, 2, 8); }
+      if (!up) { c.fillStyle = '#c9a77a'; c.fillRect(x, y, 8, 2); c.fillStyle = '#7a5a3c'; c.fillRect(x + 1, y + 2, 6, 1); }   // the split top: pale heartwood
+      return true;
+    }
+    if (m === 'ice' || m === 'icecap') {
+      const deep = up && S(room, tx, ty - 2);
+      c.fillStyle = m === 'ice' ? '#a9cbe6' : '#cfe2f2'; c.fillRect(x, y, 8, 8);
+      c.fillStyle = 'rgba(255,255,255,0.55)'; const k = ((tx * 5 + ty * 3) % 9); c.fillRect(x + k % 8, y, 1, 8); c.fillRect(x + (k + 4) % 8, y + 2, 1, 5);
+      c.fillStyle = 'rgba(70,120,170,0.35)'; c.fillRect(x + (k + 2) % 8, y + 1, 1, 6);
+      if (!up) { c.fillStyle = '#f6fbff'; c.fillRect(x, y, 8, 2); }
+      if (!dn && m === 'ice') { c.fillStyle = '#d8ecfa'; for (let i = 0; i < 8; i += 2) c.fillRect(x + i, y + 8, 1, 1 + ((hash2(tx, i, 9) * 4) | 0)); }   // its broken foot drips
+      if (!lf) { c.fillStyle = 'rgba(255,255,255,0.6)'; c.fillRect(x, y, 1, 8); } if (!rt) { c.fillStyle = 'rgba(60,100,150,0.5)'; c.fillRect(x + 7, y, 1, 8); }
+      if (deep && m === 'icecap') { c.fillStyle = 'rgba(60,110,160,0.18)'; c.fillRect(x, y, 8, 8); }
+      return true;
+    }
+    if (m === 'masonry') {   // the viaduct's piers: dressed stone, weathered
+      const st = rgb('#8a8478');
+      c.fillStyle = css(mixA(st, ROCK[2], 0.3)); c.fillRect(x, y, 8, 8);
+      c.fillStyle = 'rgba(40,40,50,0.45)'; c.fillRect(x, y + 3, 8, 1); c.fillRect(x, y + 7, 8, 1); c.fillRect(x + ((ty % 2) ? 2 : 6), y, 1, 3); c.fillRect(x + ((ty % 2) ? 6 : 2), y + 4, 1, 3);
+      c.fillStyle = 'rgba(255,240,220,0.18)'; c.fillRect(x, y, 8, 1);
+      if (!up) { c.fillStyle = '#f2f5fa'; c.fillRect(x, y - 1, 8, 3); c.fillStyle = '#c4d0e2'; c.fillRect(x, y + 2, 8, 1); }
+      if (!lf) { c.fillStyle = 'rgba(255,220,180,0.3)'; c.fillRect(x, y, 1, 8); } if (!rt) { c.fillStyle = 'rgba(20,24,40,0.45)'; c.fillRect(x + 6, y, 2, 8); }
+      return true;
+    }
+    if (m === 'deck' || m === 'boards') {   // the trestle's timbers / the ropeway's deck boards
+      c.fillStyle = '#5e4230'; c.fillRect(x, y, 8, 8); c.fillStyle = '#7d5a3e'; c.fillRect(x, y, 8, 3); c.fillStyle = '#9a7450'; c.fillRect(x, y, 8, 1);
+      c.fillStyle = '#3a2618'; c.fillRect(x + ((tx * 3) % 8), y + 1, 1, 2); c.fillRect(x, y + 7, 8, 1);
+      if (m === 'boards') { c.fillStyle = '#4a3222'; c.fillRect(x, y + 3, 8, 5); }
+      return true;
+    }
+    if (m === 'portal') {   // the tunnel's rock and its dressed arch
+      drawRock(c, room, tx, ty, x, y, up, dn, lf, rt, a, n);
+      return true;
+    }
+    drawRock(c, room, tx, ty, x, y, up, dn, lf, rt, a, n);
+    if (m === 'platform' && !up) {   // the Halt's platform: a coping of dressed stone, a white edge line
+      c.fillStyle = '#a8a294'; c.fillRect(x, y, 8, 3); c.fillStyle = '#d2ccbc'; c.fillRect(x, y, 8, 1); c.fillStyle = '#6e685c'; c.fillRect(x + ((tx % 3) ? 7 : 3), y, 1, 3);
+    }
+    return true;
+  };
+
+  // the rock's beds: bands of different stone, each its own thickness and tone, gently bent; jointed across
+  const BED = [];
+  function bedAt(wx, wy) {
+    const off = vn(wx * 0.012, 0.5, 600) * 26 + vn(wx * 0.05, 1.5, 601) * 5;   // the beds bend, slowly
+    let y = wy + off, k = Math.floor(y / 4);
+    // walk back to the bed's top: beds are 2..6 steps of 4px (hash-chosen breaks)
+    let top = k; while (top > k - 6 && hash2(top, 7, 602) > 0.34) top--;
+    return { id: top, depth: y - top * 4, tone: 0.86 + hash2(top, 3, 603) * 0.26, warm: hash2(top, 5, 604) - 0.5, jw: 10 + ((hash2(top, 9, 605) * 18) | 0) };
+  }
+  function drawRock(c, room, tx, ty, x, y, up, dn, lf, rt, a, n) {
+    const d = depthIn(room, tx, ty);
+    const base0 = shade(rockAt(a), 1 - d * 0.07);
+    const big = 0.9 + vn(tx * 0.07, ty * 0.07, 21) * 0.2;
+    for (let r = 0; r < 8; r++) {
+      const wy = ty * 8 + r, B = bedAt(tx * 8 + 4, wy);
+      let col = shade(base0, B.tone * big);
+      col = [col[0] + B.warm * 10, col[1] + B.warm * 4, col[2] - B.warm * 8];
+      c.fillStyle = css(col); c.fillRect(x, y + r, 8, 1);
+      if (B.depth < 1) { c.fillStyle = css(shade(col, 0.66)); c.fillRect(x, y + r, 8, 1); }                    // the bed's parting
+      else if (B.depth < 2) { c.fillStyle = css(shade(col, 1.14)); c.fillRect(x, y + r, 8, 1); }               // its lit lip
+      // joints: short upright cracks, staggered bed by bed
+      for (let jx = 0; jx < 8; jx++) { const wx = tx * 8 + jx; if ((wx + B.id * 7) % B.jw === 0 && B.depth > 1) { c.fillStyle = css(shade(col, 0.7)); c.fillRect(x + jx, y + r, 1, 1); } }
+    }
+    // grain, a scatter of lighter and darker flecks; up high, frost in the cracks
+    for (let i = 0; i < 4; i++) { const h = hash2(tx * 7 + i, ty, 13); c.fillStyle = h > 0.5 ? 'rgba(255,240,220,0.16)' : 'rgba(10,10,20,0.16)'; c.fillRect(x + ((hash2(i, tx, ty) * 8) | 0), y + ((hash2(ty, i, tx) * 8) | 0), 1, 1); }
+    if (a > 0.6 && n > 0.7) { c.fillStyle = 'rgba(235,245,255,0.55)'; c.fillRect(x + ((n * 13) % 7 | 0), y + ((n * 29) % 7 | 0), 2, 1); }
+    if (a < 0.35 && d > 0 && n < 0.07) { c.fillStyle = '#3c5a2e'; c.fillRect(x + 2, y + 3, 3, 2); c.fillStyle = '#5a7c33'; c.fillRect(x + 3, y + 3, 1, 1); }   // a cushion of moss in a crack
+    // the faces: the west side catches the low sun, the east falls into shadow, the underside is dark
+    if (!lf) { c.fillStyle = 'rgba(255,214,160,0.28)'; c.fillRect(x, y, 2, 8); c.fillStyle = 'rgba(255,230,190,0.35)'; c.fillRect(x, y, 1, 8); }
+    if (!rt) { c.fillStyle = 'rgba(16,20,40,0.38)'; c.fillRect(x + 5, y, 3, 8); c.fillStyle = 'rgba(10,12,28,0.4)'; c.fillRect(x + 7, y, 1, 8); }
+    if (!dn) { c.fillStyle = 'rgba(12,14,26,0.5)'; c.fillRect(x, y + 6, 8, 2); if (a < 0.4 && hash2(tx, ty, 610) > 0.6) { c.fillStyle = '#4a3424'; c.fillRect(x + ((n * 17) % 6 | 0), y + 8, 1, 2 + ((n * 5) | 0)); } }   // roots hang from undersides in the wood
+    if (!up) drawCap(c, room, tx, ty, x, y, lf, rt, a);
+    else if (!S(room, tx, ty - 2) && capKind(tx, ty - 1) === 'snow') { c.fillStyle = 'rgba(200,215,240,0.25)'; c.fillRect(x, y, 8, 3); }
+  }
+
+  function drawCap(c, room, tx, ty, x, y, lf, rt, a) {
+    const k = capKind(tx, ty), h = hash2(tx, ty, 4);
+    if (k === 'moss') {
+      c.fillStyle = '#3f5a2a'; c.fillRect(x, y, 8, 4);
+      c.fillStyle = '#5a7c33'; c.fillRect(x, y, 8, 3);
+      c.fillStyle = '#7a9c3e'; c.fillRect(x, y, 8, 1);
+      for (let i = 0; i < 8; i++) if (hash2(tx * 8 + i, ty, 6) > 0.55) { c.fillStyle = hash2(i, tx, 7) > 0.5 ? '#8cb04a' : '#5f8236'; c.fillRect(x + i, y - 1 - ((hash2(i, ty, tx) * 2) | 0), 1, 1 + ((hash2(i, tx, 2) * 2) | 0)); }
+      for (let i = 0; i < 8; i++) if (hash2(tx * 8 + i, ty, 16) > 0.7) { c.fillStyle = '#3a5226'; c.fillRect(x + i, y + 4, 1, 1 + ((hash2(i, tx, 3) * 3) | 0)); }   // moss down the face
+      if (h > 0.9) { c.fillStyle = ['#f2e6c8', '#e9b94a', '#c9a0d8', '#f0f0f0'][(h * 97 | 0) % 4]; c.fillRect(x + ((h * 61) % 7 | 0), y - 2, 1, 1); }   // a flower
+      if (!lf) { c.fillStyle = '#4a6a2c'; c.fillRect(x - 1, y + 1, 1, 3); } if (!rt) { c.fillStyle = '#34482a'; c.fillRect(x + 8, y + 1, 1, 2); }
+    } else if (k === 'scree') {
+      c.fillStyle = '#8c8578'; c.fillRect(x, y, 8, 3); c.fillStyle = '#b5ad9c'; c.fillRect(x, y, 8, 1);
+      for (let i = 0; i < 3; i++) { const hx = (hash2(tx, ty, 30 + i) * 7) | 0; c.fillStyle = hash2(i, tx, 31) > 0.5 ? '#9a917f' : '#6e675b'; c.fillRect(x + hx, y - 1, 2, 1); }
+      if (h > 0.6) { c.fillStyle = '#b7b053'; c.fillRect(x + ((h * 41) % 6 | 0), y + 1, 2, 1); }      // lichen
+      if (h < 0.25) { c.fillStyle = '#6f8a3a'; c.fillRect(x + ((h * 53) % 7 | 0), y - 1, 1, 2); }     // a last tuft of grass
+      if (h > 0.45 && h < 0.55) { c.fillStyle = '#eef3f9'; c.fillRect(x + 1, y - 1, 4, 2); }          // a scrap of old snow
+    } else {
+      c.fillStyle = '#b8c6dc'; c.fillRect(x, y + 2, 8, 3);
+      c.fillStyle = '#eef3fa'; c.fillRect(x, y - 1, 8, 4);
+      c.fillStyle = '#ffffff'; c.fillRect(x, y - 1, 8, 1);
+      c.fillStyle = 'rgba(255,224,190,0.5)'; c.fillRect(x, y - 1, 3, 1);   // the low sun on it
+      if (h > 0.5) { c.fillStyle = '#ffffff'; c.fillRect(x + ((h * 29) % 5 | 0), y - 2, 3, 1); }
+      if (!lf) { c.fillStyle = '#f4f8fc'; c.fillRect(x - 1, y, 1, 3); } if (!rt) { c.fillStyle = '#ccd8ea'; c.fillRect(x + 8, y, 1, 3); c.fillStyle = '#ffffff'; c.fillRect(x + 8, y - 1, 1, 1); }
+    }
+  }
+
+  function drawPlank(c, room, tx, ty, x, y) {
+    const k = plank(tx, ty), lf = room.tile(tx - 1, ty) === T.ONEWAY, rt = room.tile(tx + 1, ty) === T.ONEWAY;
+    if (k === 'bough') {   // a living bough: bark on top, needles hanging under it
+      c.fillStyle = '#5a3f2c'; c.fillRect(x, y, 8, 2); c.fillStyle = '#8a6646'; c.fillRect(x, y, 8, 1);
+      for (let i = 0; i < 8; i += 2) { const h = hash2(tx * 8 + i, ty, 50); c.fillStyle = h > 0.5 ? '#2f4d2e' : '#3e6236'; c.fillRect(x + i, y + 2, 2, 2 + ((h * 3) | 0)); c.fillStyle = '#4f7a3c'; c.fillRect(x + i, y + 2, 1, 1); }
+      if (!lf || !rt) { c.fillStyle = '#2f4d2e'; c.fillRect(x + (lf ? 6 : 0), y - 1, 2, 2); }
+      return;
+    }
+    if (k === 'bridge') {
+      c.fillStyle = '#6e4c32'; c.fillRect(x, y, 8, 3); c.fillStyle = '#9a7048'; c.fillRect(x, y, 8, 1); c.fillStyle = '#3e2a1c'; c.fillRect(x + 7, y, 1, 3); return;
+    }
+    if (k === 'grating') {
+      c.fillStyle = '#3a3a40'; c.fillRect(x, y, 8, 2); c.fillStyle = '#6a6a74'; for (let i = 0; i < 8; i += 2) c.fillRect(x + i, y, 1, 2); c.fillStyle = 'rgba(0,0,0,0.4)'; c.fillRect(x, y + 2, 8, 1); return;
+    }
+    if (k === 'rung') {   // a ladder's rung, between its two rails (the rails are drawn with the scaffold)
+      c.fillStyle = '#6a4a30'; c.fillRect(x, y, 8, 2); c.fillStyle = '#a07a52'; c.fillRect(x, y, 8, 1); return;
+    }
+    // timber decking: planks end-on, a nail head, a little shadow under
+    c.fillStyle = '#6b4a30'; c.fillRect(x, y, 8, 3); c.fillStyle = '#a57a4e'; c.fillRect(x, y, 8, 1);
+    c.fillStyle = '#3c2818'; c.fillRect(x + ((tx * 5) % 4) + 2, y + 1, 1, 2); c.fillStyle = 'rgba(0,0,0,0.3)'; c.fillRect(x, y + 3, 8, 1);
+    if (hash2(tx, ty, 60) > 0.8) { c.fillStyle = '#c8c0b0'; c.fillRect(x + 3, y + 1, 1, 1); }
+  }
+
+  function drawIce(c, room, tx, ty, t, x, y) {
+    if (t === T.SPIKE_D) {   // icicles: long, uneven, blue at the root, glinting at the tip
+      for (let i = 0; i < 8; i += 2) {
+        const L = 3 + ((hash2(tx * 8 + i, ty, 70) * 5) | 0);
+        c.fillStyle = '#9fc6e6'; c.fillRect(x + i, y, 2, Math.max(1, L - 2)); c.fillStyle = '#dff0fc'; c.fillRect(x + i, y, 1, L); c.fillStyle = '#ffffff'; c.fillRect(x + i, y + L - 1, 1, 1);
+      }
+      c.fillStyle = '#e8f2fb'; c.fillRect(x, y, 8, 1);
+      return;
+    }
+    if (t === T.SPIKE_U) {   // ice in a crevasse's throat: blue shards
+      c.fillStyle = '#4e7aa6'; c.fillRect(x, y + 6, 8, 2);
+      for (let i = 0; i < 8; i += 3) { const L = 4 + ((hash2(tx * 8 + i, ty, 71) * 4) | 0); c.fillStyle = '#7fb0d8'; c.fillRect(x + i, y + 8 - L, 2, L); c.fillStyle = '#e8f6ff'; c.fillRect(x + i, y + 8 - L, 1, 2); }
+      return;
+    }
+    // (sideways spikes: not used in the Col)
+    c.fillStyle = '#9fc6e6'; c.fillRect(x, y + 2, 8, 4);
+  }
+
+  // ================================================================== THE SKY AND THE MOUNTAIN (screen space)
+  // The summit stands over the room's west half; climbing, it comes down into view and the near ridges sink away
+  // below. All the painting is done once into offscreen canvases; each frame only places them.
+  const BG = {};
+  const camK = (room, cam) => ({ ax: room.pw > VIEW_W ? cam.x / (room.pw - VIEW_W) : 0, ay: room.ph > VIEW_H ? 1 - cam.y / (room.ph - VIEW_H) : 0 });   // ay: 0 at the foot, 1 at the top
+  WAI.MTN.camK = camK;
+
+  function canvas(w, h) { const cv = document.createElement('canvas'); cv.width = w; cv.height = h; return cv; }
+
+  // the massif, painted as a mountain painter would: crisp faces between aretes and couloirs fanning down from the
+  // summit, the west faces lit warm, the east faces in blue shadow; snow on the upper faces, cliff bands of bare rock,
+  // scree and then forest below, and the valley's haze over its foot.
+  const MW = 780, MH = 300, SX = 392, SY = 40;
+  function paintMassif() {
+    const W = MW, H = MH, cv = canvas(W, H), c = cv.getContext('2d'), img = c.createImageData(W, H), D = img.data;
+    // the skyline: the horn of the summit leaning a little east, a notch, the long west shoulder, a lesser peak east
+    const keys = [[0, 250], [60, 228], [130, 200], [190, 170], [240, 150], [280, 128], [318, 104], [344, 84], [362, 66], [376, 50], [386, 42], [SX, SY], [398, 44], [410, 58],
+      [424, 74], [446, 90], [470, 104], [492, 108], [512, 100], [540, 84], [556, 80], [574, 92], [610, 116], [660, 146], [720, 180], [780, 206]];
+    const top = new Float32Array(W);
+    for (let x = 0; x < W; x++) {
+      let i = 0; while (i < keys.length - 2 && keys[i + 1][0] < x) i++;
+      const [x0, y0] = keys[i], [x1, y1] = keys[i + 1], t = clamp((x - x0) / (x1 - x0), 0, 1);
+      top[x] = Math.round(y0 + (y1 - y0) * t + (vn(x * 0.11, 1.7, 81) - 0.5) * 4 + (hash2(x >> 1, 3, 82) > 0.8 ? -1 : 0));
+    }
+    // the lines down the faces: aretes (lit to their west) and couloirs, from the summit and from the east peak
+    const L = [];
+    const line = (sx, sy, slope, curve, wob, seed, ridge, len) => L.push({ sy, ridge, len,
+      x: y => sx + (y - sy) * slope * (1 + curve * (y - sy) / 200) + (vn((y - sy) * 0.035, seed, 300) - 0.5) * wob * clamp((y - sy) / 80, 0, 1) + (vn(y * 0.3, seed, 301) - 0.5) * 1.6 });
+    [[-1.3, 0.15, 18, 1, 999], [-0.86, -0.05, 22, 0, 200], [-0.5, 0.2, 26, 1, 999], [-0.18, 0.05, 20, 0, 230], [0.08, 0.25, 26, 1, 999], [0.34, 0.1, 20, 0, 180], [0.66, 0.0, 24, 1, 999]]
+      .forEach(([sl, cu, wo, r, len], i) => line(SX, SY, sl, cu, wo, 310 + i, !!r, len));
+    [[-0.3, 0.1, 16, 1], [0.05, 0.2, 18, 0], [0.42, 0.1, 18, 1]].forEach(([sl, cu, wo, r], i) => line(556, 80, sl, cu, wo, 330 + i, !!r, 999));
+    const PAL = {
+      snowL: rgb('#fff2e0'), snowL2: rgb('#f2dcc8'), snowS: rgb('#a7b6d8'), snowS2: rgb('#93a4cc'),
+      rockL: rgb('#a0827a'), rockS: rgb('#56617f'), rockS2: rgb('#48526f'),
+      scree: rgb('#9a8f8c'), forest: rgb('#344c42'), forest2: rgb('#41604f'), haze: rgb('#c6ccdc'), hazeW: rgb('#ead8c6'),
+    };
+    for (let y = 0; y < H; y++) {
+      const xs = L.filter(l => y > l.sy && y < l.sy + l.len).map(l => ({ x: l.x(y), r: l.ridge })).sort((a, b) => a.x - b.x);
+      for (let x = 0; x < W; x++) {
+        const o = (y * W + x) * 4, tp = top[x];
+        if (y < tp) { D[o + 3] = 0; continue; }
+        const depth = y - tp;
+        let k = 0; while (k < xs.length && xs[k].x < x) k++;
+        let lit = k < xs.length ? xs[k].r : x < 360;
+        if (!xs.length) lit = x < SX;
+        const dE = k < xs.length ? xs[k].x - x : 99, dW = k > 0 ? x - xs[k - 1].x : 99;
+        // rock: three cliff bands across the faces (snow lying on each ledge), wind-scoured aretes, the summit's horn,
+        // and the bare lower faces; everything else is snow, flat and clean, in two tones
+        const by = y + (vn(x * 0.03, 1, 340) - 0.5) * 16;
+        const band = !lit && (Math.abs(by - (tp + 96)) < 2 || Math.abs(by - (tp + 140)) < 2.6) && vn(x * 0.05, y * 0.02, 342) > 0.45;
+        const scour = dW < 1.2 && k > 0 && xs[k - 1].r && depth > 30 && vn(x * 0.1, y * 0.05, 343) > 0.5;
+        const horn = depth < 22 && Math.abs(x - SX) < 22 && (x - SX) * 0.6 + depth * 0.9 > 4 && vn(x * 0.25, y * 0.25, 344) > 0.5;
+        const lowRock = depth > 158 + vn(x * 0.02, 3, 345) * 30;
+        const isRock = band || scour || horn || lowRock;
+        let col = isRock ? (lit ? PAL.rockL : PAL.rockS) : (lit ? PAL.snowL : PAL.snowS);
+        if (!isRock && ((lit && dE < 2.5 && k < xs.length && !xs[k].r) || (!lit && dW < 2.5 && k > 0 && !xs[k - 1].r))) col = lit ? PAL.snowL2 : PAL.snowS2;   // the couloirs' floors
+        if (!lit && !isRock && dW < 1.6 && k > 0 && xs[k - 1].r) col = mixA(col, PAL.snowL, 0.4);   // the arete's crest catches the light
+        if (isRock && lowRock && hash2(x, y, 347) > 0.7) col = shade(col, 0.88);
+        // scree, then forest, on the lowest slopes
+        if (depth > 196) { const f = clamp((depth - 196) / 30, 0, 1); if (hash2(x, y, 349) < f * 0.7) col = lit ? PAL.scree : shade(PAL.scree, 0.66); }
+        if (depth > 222) { const f = clamp((depth - 222) / 30, 0, 1) * (0.6 + vn(x * 0.07, y * 0.07, 350) * 0.6); if (hash2(x >> 1, y, 351) < f) col = (lit && hash2(x, y, 352) > 0.5) ? PAL.forest2 : PAL.forest; }
+        const hz = clamp((depth - 50) / 240, 0, 1) * 0.6 + 0.1;
+        col = mixA(col, mixA(PAL.haze, PAL.hazeW, lit ? 0.45 : 0.05), hz);
+        D[o] = col[0]; D[o + 1] = col[1]; D[o + 2] = col[2]; D[o + 3] = 255;
+      }
+    }
+    c.putImageData(img, 0, 0);
+    const fg = c.createLinearGradient(0, H - 110, 0, H); fg.addColorStop(0, 'rgba(204,208,222,0)'); fg.addColorStop(1, 'rgba(210,212,224,1)');
+    c.globalCompositeOperation = 'source-atop'; c.fillStyle = fg; c.fillRect(0, H - 110, W, 110); c.globalCompositeOperation = 'source-over';
+    // the old upper line across the lower faces: a thread of ledge, a little viaduct over a couloir, a tunnel's mouth
+    c.strokeStyle = 'rgba(74,64,72,0.35)'; c.lineWidth = 1; c.beginPath(); c.moveTo(250, 252);
+    for (const [qx, qy] of [[300, 240], [360, 234], [420, 224], [500, 212], [592, 196]]) c.lineTo(qx, qy); c.stroke();
+    c.fillStyle = 'rgba(74,64,72,0.4)'; for (let k = 0; k < 4; k++) c.fillRect(424 + k * 6, 222 - k, 1, 4); c.fillStyle = 'rgba(30,28,40,0.85)'; c.fillRect(590, 193, 3, 3);
+    // the ropeway: from the Halt (down to the east, off the canvas) up to the High Post, on its pylons
+    const A = [W + 30, H - 10], B = [SX + 18, SY + 3], Q = [600, 170];
+    for (let i = 40; i < 100; i++) { const k0 = i / 100, k1 = (i + 1) / 100, P2 = k => [(1 - k) * (1 - k) * A[0] + 2 * (1 - k) * k * Q[0] + k * k * B[0], (1 - k) * (1 - k) * A[1] + 2 * (1 - k) * k * Q[1] + k * k * B[1]];
+      const [x0, y0] = P2(k0), [x1, y1] = P2(k1); c.strokeStyle = `rgba(36,32,42,${(0.75 * clamp((i - 40) / 25, 0, 1)).toFixed(2)})`; c.lineWidth = 1; c.beginPath(); c.moveTo(x0, y0); c.lineTo(x1, y1); c.stroke(); }   // (it fades into the air below: it comes up out of the haze)
+    for (const k of [0.62, 0.8]) { const x = (1 - k) * (1 - k) * A[0] + 2 * (1 - k) * k * Q[0] + k * k * B[0], y = (1 - k) * (1 - k) * A[1] + 2 * (1 - k) * k * Q[1] + k * k * B[1]; c.fillStyle = 'rgba(36,32,42,0.8)'; c.fillRect(Math.round(x), Math.round(y), 1, 5); c.fillRect(Math.round(x) - 2, Math.round(y), 5, 1); }
+    // the High Post: on the very top, a lamp tower and a sorting house under one roof-line, a mast with a pennant
+    const sx = SX, sy = SY;
+    c.fillStyle = '#2b2733';
+    c.fillRect(sx + 5, sy - 3, 12, 6); c.beginPath(); c.moveTo(sx + 3, sy - 3); c.lineTo(sx + 11, sy - 8); c.lineTo(sx + 19, sy - 3); c.fill();
+    c.fillRect(sx - 3, sy - 13, 6, 16); c.beginPath(); c.moveTo(sx - 4, sy - 13); c.lineTo(sx, sy - 18); c.lineTo(sx + 4, sy - 13); c.fill();
+    c.fillRect(sx, sy - 25, 1, 7); c.fillStyle = '#b8402e'; c.fillRect(sx + 1, sy - 25, 3, 1); c.fillRect(sx + 1, sy - 24, 2, 1);
+    c.fillStyle = '#d8a860'; c.fillRect(sx + 8, sy - 1, 1, 2); c.fillRect(sx + 12, sy - 1, 1, 2);
+    BG.lamp = [sx, sy - 10];
+    return cv;
+  }
+
+  // a range of nearer ridges: a soft silhouette, darker at the crest's foot, forested, hazed by distance
+  function paintRidge(W, H, seed, col, haze, trees) {
+    const cv = canvas(W, H), c = cv.getContext('2d');
+    const top = []; for (let x = 0; x <= W; x++) top.push(H * 0.35 + (fbm(x * 0.006, 1, seed, 4) - 0.5) * H * 0.6 + (vn(x * 0.05, 2, seed + 1) - 0.5) * 6);
+    const g = c.createLinearGradient(0, 0, 0, H); g.addColorStop(0, css(col)); g.addColorStop(1, css(mixA(col, haze, 0.6)));
+    c.fillStyle = g; c.beginPath(); c.moveTo(0, H); for (let x = 0; x <= W; x++) c.lineTo(x, top[x]); c.lineTo(W, H); c.fill();
+    if (trees) for (let x = 0; x < W; x += 2) {   // the forest's ragged edge along the crest: little pointed firs
+      if (hash2(x, seed, 3) < 0.55) continue;
+      const th = 3 + hash2(x, seed, 4) * 7, ty = top[x] + 1;
+      c.fillStyle = css(shade(col, 0.85 + hash2(x, seed, 5) * 0.2)); c.beginPath(); c.moveTo(x - 2, ty + 2); c.lineTo(x, ty - th); c.lineTo(x + 2, ty + 2); c.fill();
+    }
+    // light on the west-facing flanks
+    c.globalCompositeOperation = 'source-atop';
+    for (let x = 0; x < W; x++) { const sl = top[Math.min(W, x + 3)] - top[Math.max(0, x - 3)]; if (sl < -0.5) { c.fillStyle = `rgba(255,214,160,${clamp(-sl * 0.04, 0, 0.16)})`; c.fillRect(x, top[x], 1, H * 0.5); } }
+    c.globalCompositeOperation = 'source-over';
+    return cv;
+  }
+  // a cloud: soft overlapping puffs, lit warm on top, cool underneath
+  function paintCloud(w, h, seed) {
+    const cv = canvas(w, h), c = cv.getContext('2d');
+    for (let i = 0; i < 26; i++) {
+      const r = h * (0.14 + hash2(i, seed, 3) * 0.18), px = r + (w - 2 * r) * (0.05 + hash2(i, seed, 1) * 0.9), py = h * 0.55 + (hash2(i, seed, 2) - 0.5) * (h - 2.2 * r) * 0.5;
+      const g = c.createRadialGradient(px, py - r * 0.3, r * 0.1, px, py, r);
+      g.addColorStop(0, 'rgba(255,244,228,0.5)'); g.addColorStop(0.6, 'rgba(232,224,226,0.28)'); g.addColorStop(1, 'rgba(200,206,226,0)');
+      c.fillStyle = g; c.beginPath(); c.arc(px, py, r, 0, 7); c.fill();
+    }
+    return cv;
+  }
+  function ensureBG() {
+    if (BG.ready) return;
+    BG.massif = paintMassif();
+    BG.r1 = paintRidge(1500, 200, 101, rgb('#7d8ba2'), rgb('#ced2dc'), false);     // far ridges, blue
+    BG.r2 = paintRidge(1600, 300, 111, rgb('#45605e'), rgb('#9fb0b4'), true);      // forested ridges
+    BG.r3 = paintRidge(1700, 320, 121, rgb('#243a34'), rgb('#5c7066'), true);      // the near forest's shoulder
+    BG.clouds = [0, 1, 2, 3].map(k => paintCloud(260 + k * 40, 70 + k * 8, 130 + k));
+    BG.ready = true;
+  }
+
+  function mountainSky(c, room, cam, time) {
+    ensureBG();
+    const { ax, ay } = camK(room, cam);
+    // the sky: deeper blue the higher she is; the low sun's warmth along the west horizon
+    const g = c.createLinearGradient(0, 0, 0, VIEW_H);
+    g.addColorStop(0, css(mixA(rgb('#5a83c0'), rgb('#3f68ad'), ay))); g.addColorStop(0.55, css(mixA(rgb('#a9c0dc'), rgb('#8fb0da'), ay))); g.addColorStop(1, css(mixA(rgb('#f4d8a8'), rgb('#e9d6bc'), ay)));
+    c.fillStyle = g; c.fillRect(0, 0, VIEW_W, VIEW_H);
+    const sunX = 40 - ax * 40, sunY = 150 - ay * 50;
+    const sg = c.createRadialGradient(sunX, sunY, 4, sunX, sunY, 210); sg.addColorStop(0, 'rgba(255,244,214,0.95)'); sg.addColorStop(0.08, 'rgba(255,230,180,0.55)'); sg.addColorStop(1, 'rgba(255,220,170,0)');
+    c.fillStyle = sg; c.fillRect(0, 0, VIEW_W, VIEW_H);
+    // high thin cloud
+    c.fillStyle = 'rgba(255,240,226,0.18)'; for (let i = 0; i < 6; i++) { const y = 18 + i * 9 - ay * 10, x = ((i * 97 + time * 2) % (VIEW_W + 160)) - 120; c.fillRect(x | 0, y | 0, 90 + i * 14, 1); c.fillRect((x + 30) | 0, (y + 2) | 0, 50, 1); }
+    // the massif
+    const mx = Math.round(-140 - ax * 150), my = Math.round(16 - (1 - ay) * 150);
+    // (the further below it she is, the more air between: the massif lets the sky through, less so as she climbs)
+    c.globalAlpha = 1 - (1 - ay) * 0.38; c.drawImage(BG.massif, mx, my); c.globalAlpha = 1;
+    // the High Post's lamp: a warm red, breathing, its glow wider the nearer she climbs
+    const [lx, ly] = BG.lamp, X = mx + lx, Y = my + ly, pulse = 0.75 + 0.25 * Math.sin(time * 1.6);
+    if (Y > -20 && Y < VIEW_H) {
+      const R = 5 + ay * 8;
+      const lg = c.createRadialGradient(X, Y, 0, X, Y, R * 2.2); lg.addColorStop(0, `rgba(255,120,80,${0.55 * pulse})`); lg.addColorStop(0.3, `rgba(240,90,60,${0.25 * pulse})`); lg.addColorStop(1, 'rgba(240,90,60,0)');
+      c.fillStyle = lg; c.fillRect(X - R * 2.2, Y - R * 2.2, R * 4.4, R * 4.4);
+      c.fillStyle = `rgba(255,${180 + 50 * pulse | 0},140,1)`; c.fillRect(Math.round(X) - 1, Math.round(Y) - 1, 2, 2);
+    }
+    // clouds drifting between the peaks
+    for (let i = 0; i < 4; i++) {
+      const cl = BG.clouds[i], sp = 3 + i * 1.6, span = VIEW_W + cl.width + 200;
+      const x = ((i * 311 + time * sp - ax * (60 + i * 20)) % span + span) % span - cl.width - 100;
+      const y = my + [140, 190, 100, 240][i];
+      c.globalAlpha = 0.85; c.drawImage(cl, Math.round(x), Math.round(y)); c.globalAlpha = 1;
+    }
+    // the ridges: sinking away as she climbs
+    c.drawImage(BG.r1, Math.round(-ax * 260), Math.round(95 + ay * 150));
+    c.drawImage(BG.r2, Math.round(-ax * 380 - 40), Math.round(120 + ay * 230));
+    c.drawImage(BG.r3, Math.round(-ax * 520 - 80), Math.round(150 + ay * 330));
+    // up high, a sea of cloud fills the valleys below
+    if (ay > 0.55) {
+      const k = sstep(0.55, 0.95, ay), y = 260 - k * 70;
+      const cg = c.createLinearGradient(0, y - 20, 0, VIEW_H); cg.addColorStop(0, 'rgba(250,238,222,0)'); cg.addColorStop(0.25, `rgba(248,236,222,${0.7 * k})`); cg.addColorStop(1, `rgba(236,228,226,${0.9 * k})`);
+      c.fillStyle = cg; c.fillRect(0, y - 20, VIEW_W, VIEW_H - y + 20);
+      for (let i = 0; i < 3; i++) { const cl = BG.clouds[i]; const x = ((i * 200 + time * (4 + i)) % (VIEW_W + 300)) - 260; c.globalAlpha = 0.7 * k; c.drawImage(cl, Math.round(x), Math.round(y - 30 + i * 10)); }
+      c.globalAlpha = 1;
+    }
+  }
+  WAI.MTN.ensureBG = ensureBG; WAI.MTN.BG = BG;
+
+  THEMES.foothills = { interior: false, sky: ['#5a83c0', '#f4d8a8'], wall: '#6b6258', wallL: '#8a8076', wallD: '#4a443e', mortar: '#3a342e', cap: '#5a7c33', capL: '#7a9c3e',
+    back: '#4a443e', back2: '#3a342e', pattern: 'hills', plank: '#6b4a30', spike: '#dff0fc', ambient: 0, customBackdrop: mountainSky };
+
+  // ================================================================== THE BACK (cached, world space)
+  const R8 = Math.round;
+  // a wall of rock behind the play space: strata, speckle, a darker foot, its edge ragged so it never reads as a box
+  function backRock(c, x0, y0, x1, y1, opt = {}) {
+    const base = rgb(opt.col || '#3e3a38'), seed = opt.seed || 1, rag = opt.rag === undefined ? 10 : opt.rag;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x += 2) {
+      const er = Math.min(y - y0, x - x0, x1 - x) + (vn(x * 0.05, y * 0.05, seed) - 0.5) * rag;
+      if (opt.top !== false && er < 0) continue;
+      const k = vn(x * 0.04, y * 0.04, seed + 1), B = bedAt(x + seed * 13, y);
+      let col = shade(base, (0.85 + k * 0.3) * (0.9 + (B.tone - 0.86) * 0.8));
+      if (B.depth < 1) col = shade(col, 0.72); else if (B.depth < 2) col = shade(col, 1.1);
+      if ((x + B.id * 7) % (B.jw * 2) < 2 && B.depth > 1) col = shade(col, 0.8);
+      if (opt.wet && Math.abs(x - opt.wet) < 70) col = mixA(col, rgb('#2a3a44'), clamp(1 - Math.abs(x - opt.wet) / 70, 0, 1) * 0.5);
+      if (opt.moss && vn(x * 0.3, y * 0.012, seed + 3) > 0.78 && vn(x * 0.05, y * 0.05, seed + 4) > 0.45) col = mixA(col, rgb('#3c5a2e'), 0.55);
+      if (opt.lit) col = mixA(col, rgb('#8a8478'), clamp(1 - (y - y0) / opt.lit, 0, 1) * 0.45);
+      c.fillStyle = css(col); c.fillRect(x, y, 2, 1);
+    }
+  }
+  // a fir: a straight trunk, tiers of drooping boughs, lit on their west tips; pal: [dark, mid, light, trunk]
+  function fir(c, x, base, h, w, pal, seed, opt = {}) {
+    const top = base - h;
+    c.fillStyle = pal[3]; c.fillRect(R8(x - 1), R8(top + h * 0.15), 3, R8(h * 0.85));
+    c.fillStyle = 'rgba(0,0,0,0.25)'; c.fillRect(R8(x + 1), R8(top + h * 0.15), 1, R8(h * 0.85));
+    const tiers = opt.tiers || Math.max(6, R8(h / 10)), bare = opt.bare || 0;
+    for (let i = tiers - 1; i >= 0; i--) {
+      const k = i / (tiers - 1), ty = top + h * (0.04 + k * (0.86 - bare)), tw = w * (0.1 + k * 0.9) * (0.85 + hash2(i, seed, 1) * 0.3), th2 = (8 + k * 12) * clamp(h / 260, 0.7, 1.6);
+      // the tier: a fan of needles with a ragged hem
+      c.fillStyle = pal[0]; c.beginPath(); c.moveTo(x, ty - th2 * 0.6); c.lineTo(x - tw, ty + th2 * 0.5); c.lineTo(x + tw, ty + th2 * 0.5); c.closePath(); c.fill();
+      for (let j = -tw; j < tw; j += 2) { const dd = 2 + hash2(j | 0, i + seed, 2) * 4; c.fillRect(R8(x + j), R8(ty + th2 * 0.5 - 1), 2, R8(dd)); }
+      c.fillStyle = pal[1]; c.beginPath(); c.moveTo(x, ty - th2 * 0.6); c.lineTo(x - tw * 0.92, ty + th2 * 0.3); c.lineTo(x + tw * 0.4, ty + th2 * 0.25); c.closePath(); c.fill();
+      c.fillStyle = pal[2]; for (let j = -tw; j < -tw * 0.3; j += 2) if (hash2(j | 0, i, seed) > 0.4) c.fillRect(R8(x + j), R8(ty + th2 * 0.3 + (j + tw) * 0.15 - 1), 2, 1);   // the sun on its west tips
+    }
+    if (opt.snag) { c.fillStyle = pal[3]; c.fillRect(R8(x - 1), R8(top - 8), 2, 10); }
+  }
+  function birch(c, x, base, h, seed) {
+    const lean = (hash2(seed, 1, 3) - 0.5) * 6;
+    for (let y = 0; y < h; y++) { const xx = R8(x + lean * y / h); c.fillStyle = '#e6e2d6'; c.fillRect(xx, R8(base - y), 2, 1); if (hash2(xx, y, seed) > 0.8) { c.fillStyle = '#2e2a28'; c.fillRect(xx, R8(base - y), 2, 1); } }
+    c.fillStyle = 'rgba(40,40,40,0.25)'; c.fillRect(R8(x + 1), R8(base - h), 1, h);
+    for (let i = 0; i < 34; i++) {   // small leaves in loose clusters, yellow-green, catching the low sun
+      const a = hash2(i, seed, 4) * 6.28, r = hash2(i, seed, 5) * 16, lx = x + lean + Math.cos(a) * r * 0.8, ly = base - h + 10 + Math.sin(a) * r * 0.9;
+      c.fillStyle = ['#a8b84a', '#c9c25a', '#8a9a3a', '#e0d27a'][i % 4]; c.fillRect(R8(lx), R8(ly), 2, 2);
+    }
+  }
+  function larch(c, x, base, h, seed) {   // golden needles: the forest's one warm tree
+    fir(c, x, base, h, h * 0.17, ['#7a5a2a', '#a37a36', '#d8ae5a', '#5a3e26'], seed);
+  }
+  // timber: a post, a beam, a brace (with a little light on the top/west faces)
+  const post = (c, x, y0, y1, w = 3) => { c.fillStyle = '#5a3e28'; c.fillRect(R8(x), R8(y0), w, R8(y1 - y0)); c.fillStyle = '#8a6440'; c.fillRect(R8(x), R8(y0), 1, R8(y1 - y0)); c.fillStyle = '#3a2618'; c.fillRect(R8(x) + w - 1, R8(y0), 1, R8(y1 - y0)); };
+  const beam = (c, x0, x1, y, h = 2) => { c.fillStyle = '#5a3e28'; c.fillRect(R8(x0), R8(y), R8(x1 - x0), h); c.fillStyle = '#8a6440'; c.fillRect(R8(x0), R8(y), R8(x1 - x0), 1); };
+  const brace = (c, x0, y0, x1, y1) => { c.strokeStyle = '#4e3622'; c.lineWidth = 2; c.beginPath(); c.moveTo(x0, y0); c.lineTo(x1, y1); c.stroke(); };
+  const rope = (c, x0, y0, x1, y1, sag = 4) => { c.strokeStyle = 'rgba(70,56,40,0.9)'; c.lineWidth = 1; c.beginPath(); c.moveTo(x0 + 0.5, y0 + 0.5); c.quadraticCurveTo((x0 + x1) / 2, (y0 + y1) / 2 + sag, x1 + 0.5, y1 + 0.5); c.stroke(); };
+  // dressed stone around an opening
+  function arch(c, x0, y0, w, h, col = '#8a8276') {
+    const cx = x0 + w / 2;
+    c.fillStyle = col; for (let a = 0; a <= 10; a++) { const t = Math.PI * a / 10, rx = w / 2 + 3, ry = Math.min(h * 0.45, w / 2 + 3); c.fillRect(R8(cx - Math.cos(t) * rx) - 2, R8(y0 + ry - Math.sin(t) * ry) - 2, 5, 4); }
+    c.fillRect(R8(x0) - 4, R8(y0 + Math.min(h * 0.45, w / 2 + 3)), 4, R8(h - Math.min(h * 0.45, w / 2 + 3))); c.fillRect(R8(x0 + w), R8(y0 + Math.min(h * 0.45, w / 2 + 3)), 4, R8(h - Math.min(h * 0.45, w / 2 + 3)));
+    c.fillStyle = 'rgba(30,26,24,0.45)'; for (let a = 1; a < 10; a += 2) { const t = Math.PI * a / 10, rx = w / 2 + 3, ry = Math.min(h * 0.45, w / 2 + 3); c.fillRect(R8(cx - Math.cos(t) * rx), R8(y0 + ry - Math.sin(t) * ry) - 2, 1, 4); }
+  }
+  function text(c, str, x, y, col, size = 5, align = 'center', font = 'Georgia, serif') { c.fillStyle = col; c.font = `${size}px ${font}`; c.textAlign = align; c.fillText(str, R8(x), R8(y)); c.textAlign = 'left'; }
+
+  COL.paintBack = function (c, room) {
+    // ---- the gorge: its back wall, wet where the falls run down it
+    backRock(c, P(110), P(70), P(152), P(188), { col: '#46474c', seed: 401, wet: P(117), moss: true, rag: 14, lit: P(60) });
+    // ---- the grotto and its mouth; the tunnel through the spur; the culvert; the cave in the spray; the gallery
+    backRock(c, P(2), P(166), P(36), P(176), { col: '#2e2a28', seed: 402, top: false });
+    backRock(c, P(100), P(171), P(112), P(178), { col: '#24201e', seed: 403, top: false });
+    backRock(c, P(150), P(179), P(160), P(188), { col: '#262422', seed: 404, top: false });
+    backRock(c, P(104), P(118), P(112), P(123), { col: '#2a2e34', seed: 405, top: false });
+    backRock(c, P(172), P(52), P(254), P(64), { col: '#4a5062', seed: 406, top: false });
+    // ---- the warm light of No. 10 at the back of the grotto
+    const gl = c.createRadialGradient(P(3), P(172), 2, P(3), P(172), P(14)); gl.addColorStop(0, 'rgba(255,214,150,0.55)'); gl.addColorStop(1, 'rgba(255,200,140,0)');
+    c.fillStyle = gl; c.fillRect(P(2), P(162), P(16), P(14));
+
+    // ---- the forest: far firs in the blue shade, then the named trees
+    const farPal = ['#2c4a48', '#355654', '#4a6a5c', '#2a3a36'], midPal = ['#223a2c', '#2f4c34', '#5e7c3a', '#4a3424'];
+    for (let i = 0; i < 26; i++) { const x = P(44) + i * 26 + hash2(i, 1, 410) * 14, h = 150 + hash2(i, 2, 410) * 140; fir(c, x, P(184), h, h * 0.2, farPal, 410 + i); }
+    c.fillStyle = 'rgba(150,170,180,0.22)'; c.fillRect(P(43), P(140), P(68), P(44));   // the shade's blue air between them
+    fir(c, P(29), P(148), 360, 40, midPal, 421);                       // the great fir on the Lookout, framing the view west
+    fir(c, P(60), P(182), 420, 44, midPal, 422, { bare: 0.08 });           // the Grandfather Pine (its boughs are the jump-throughs)
+    larch(c, P(73), P(184), 210, 423);
+    birch(c, P(84), P(184), 150, 424); birch(c, P(89), P(182), 130, 425);
+    fir(c, P(97), P(178), 300, 34, midPal, 426);
+    fir(c, P(106), P(171), 230, 30, farPal, 427);
+    // the foresters' platform in the Grandfather Pine's crown: a rail round its deck
+    post(c, P(52), P(158), P(161), 2); post(c, P(67) + 6, P(158), P(161), 2); beam(c, P(52), P(68), P(158), 1);
+    // the east bank's firs, and the split pine's dead crown
+    fir(c, P(153), P(178), 200, 30, midPal, 428);
+    c.fillStyle = '#4a3424'; for (const [bx, by, bl, d] of [[166, 145, 5, -1], [166, 150, 4, 1], [166, 156, 6, -1], [166, 165, 4, 1]]) { for (let k = 0; k < P(bl); k++) c.fillRect(R8(P(bx) + d * k), R8(P(by) - k * 0.35), 2, 1); }
+
+    // ---- the Foothill Line: the trestle's timber bents under its deck (the middle span gone with the melt)
+    for (const bx of [113, 125.5, 131, 137, 143, 148.5]) {
+      post(c, P(bx), P(179), P(188), 3);
+      if (bx > 120) { brace(c, P(bx), P(180), P(bx + 5.5), P(187)); brace(c, P(bx + 5.5), P(180), P(bx), P(187)); }
+    }
+    beam(c, P(125.5), P(150), P(183), 2);
+    // the splintered ends of the fallen span
+    c.fillStyle = '#5a3e28'; c.fillRect(P(115), P(178) + 2, 6, 2); c.fillRect(P(115) + 6, P(178) + 4, 3, 2); c.fillRect(P(124), P(178) + 3, 7, 2); c.fillRect(P(122), P(178) + 6, 4, 2);
+    c.strokeStyle = '#7a7a80'; c.lineWidth = 1; c.beginPath(); c.moveTo(P(115), P(178) - 1.5); c.quadraticCurveTo(P(116.5), P(179), P(117), P(182)); c.stroke();   // a rail, hanging
+    // the old line's tunnel portals in the spur, and the sealed one in the cliff to the east
+    arch(c, P(100), P(171), P(12), P(7));
+    c.fillStyle = '#2a2420'; c.fillRect(P(172) - 1, P(171), 2, P(7));
+    arch(c, P(172) - P(6), P(171), P(6), P(7));
+    for (let k = 0; k < 6; k++) { c.fillStyle = k % 2 ? '#6a6058' : '#5a5048'; c.fillRect(P(166) + k * 8, P(175) - (k % 3) * 3, 8, P(3) + (k % 3) * 3); }   // the rockfall
+    beam(c, P(166), P(172), P(172), 2); beam(c, P(166), P(172), P(174), 2);   // boards across it
+
+    // ---- the Lantern Terrace: the surveyors' hut
+    const hx = P(C.hut[0]), hy = P(130);
+    c.fillStyle = '#6a4a32'; c.fillRect(hx, hy - 44, 76, 44);
+    for (let k = 0; k < 44; k += 4) { c.fillStyle = k % 8 ? '#5e4230' : '#74523a'; c.fillRect(hx, hy - 44 + k, 76, 3); }
+    c.fillStyle = '#3e2c20'; c.beginPath(); c.moveTo(hx - 6, hy - 44); c.lineTo(hx + 38, hy - 66); c.lineTo(hx + 82, hy - 44); c.fill();
+    c.fillStyle = '#4e3a2c'; c.beginPath(); c.moveTo(hx - 4, hy - 45); c.lineTo(hx + 38, hy - 64); c.lineTo(hx + 40, hy - 62); c.lineTo(hx, hy - 43); c.fill();
+    c.fillStyle = '#2a1e16'; c.fillRect(hx + 46, hy - 28, 12, 28);                    // the door
+    c.fillStyle = '#ffd27a'; c.fillRect(hx + 12, hy - 32, 16, 12); c.fillStyle = '#4a3422'; c.fillRect(hx + 19, hy - 32, 2, 12); c.fillRect(hx + 12, hy - 27, 16, 1);   // the lit window
+    c.fillStyle = '#3a3a40'; c.fillRect(hx + 60, hy - 76, 4, 14);                     // the stovepipe
+    // the theodolite on its tripod at the terrace's edge, a coil of rope, a bench
+    c.strokeStyle = '#4a3a2a'; c.lineWidth = 1; c.beginPath(); c.moveTo(P(173) + 4, hy); c.lineTo(P(173) + 8, hy - 14); c.lineTo(P(173) + 12, hy); c.moveTo(P(173) + 8, hy - 14); c.lineTo(P(173) + 8, hy); c.stroke();
+    c.fillStyle = '#b08a3a'; c.fillRect(P(173) + 5, hy - 18, 7, 4); c.fillStyle = '#e0c070'; c.fillRect(P(173) + 5, hy - 18, 7, 1);
+
+    // ---- the scaffold: two tall standards, their braces, the hoist's beam and wheel, the derrick, the ladders
+    post(c, P(176) + 2, P(64), P(130), 3); post(c, P(195) + 2, P(64), P(130), 3);
+    for (let y = 70; y < 128; y += 12) { brace(c, P(177), P(y), P(195), P(y + 11)); }
+    beam(c, P(189), P(197), P(96) + 2, 3);
+    c.strokeStyle = '#3a2a1e'; c.lineWidth = 2; c.beginPath(); c.arc(P(192) + 4, P(96) + 6, 5, 0, 7); c.stroke(); c.fillStyle = '#8a6440'; c.fillRect(P(192) + 3, P(96) + 5, 2, 2);
+    post(c, P(176), P(84), P(97), 2); beam(c, P(175), P(181), P(84), 2); rope(c, P(177) + 4, P(84) + 2, P(177) + 4, P(95) - 6, 0);   // the derrick (the paper crane hangs from its hook)
+    for (const lx of [181, 188]) { c.fillStyle = '#6a4a30'; for (const xx of [P(lx), P(lx + 4) - 2]) for (let y = P(67); y < P(92); y++) if (vn(y * 0.08, lx, 431) > 0.28) c.fillRect(xx, y, 2, 1); }
+
+    // ---- the gallery's end, under the Halt: a pencilled note beside the worn place (col_long)
+    // ---- the upper line: the viaduct's broken arches (stubs hanging from each pier)
+    for (const [a, z, yy] of C.piers) {
+      c.fillStyle = '#7e786c'; for (let k = 0; k < 5; k++) { c.fillRect(P(a) - 2 - k * 3, P(yy) + 4 + k * k, 3, 4); c.fillRect(P(z + 1) - 1 + k * 3, P(yy) + 4 + k * k, 3, 4); }
+    }
+
+    // ---- the Halt: the station house, the canopy, the nameboard, the ropeway's tower and its parked cabin, the portal
+    const bx = P(176), by = P(30);
+    c.fillStyle = '#7a7266'; c.fillRect(bx, by - 52, 120, 52);
+    for (let y = 0; y < 52; y += 5) for (let x = (y / 5 % 2) * 6; x < 120; x += 12) { c.fillStyle = 'rgba(40,36,30,0.25)'; c.fillRect(bx + x, by - 52 + y, 1, 5); c.fillRect(bx, by - 52 + y, 120, 1); }
+    c.fillStyle = '#5a3a2a'; c.beginPath(); c.moveTo(bx - 8, by - 52); c.lineTo(bx + 60, by - 84); c.lineTo(bx + 128, by - 52); c.fill();
+    c.fillStyle = '#6e4a34'; c.beginPath(); c.moveTo(bx - 6, by - 53); c.lineTo(bx + 60, by - 82); c.lineTo(bx + 62, by - 80); c.lineTo(bx - 2, by - 51); c.fill();
+    c.fillStyle = '#fff4dc'; c.fillRect(bx - 8, by - 54, 136, 2);   // snow along the eaves
+    c.fillStyle = '#3e3a34'; c.fillRect(bx + 98, by - 98, 8, 22);   // the chimney
+    for (const wx of [16, 44, 80]) { c.fillStyle = '#ffd27a'; c.fillRect(bx + wx, by - 38, 14, 16); c.fillStyle = '#4a3422'; c.fillRect(bx + wx + 6, by - 38, 2, 16); c.fillRect(bx + wx, by - 31, 14, 1); c.fillStyle = '#8a7e70'; c.fillRect(bx + wx - 1, by - 22, 16, 2); }
+    c.fillStyle = '#3a2a1e'; c.fillRect(bx + 62, by - 34, 12, 34);
+    // the canopy along the platform, its fretted valance
+    beam(c, bx + 120, P(206), by - 40, 3);
+    for (let x = bx + 120; x < P(206); x += 4) { c.fillStyle = '#e6d8c0'; c.fillRect(x, by - 37, 3, 3); c.fillRect(x + 1, by - 34, 1, 1); }
+    for (const px of [bx + 140, bx + 180, P(205)]) post(c, px, by - 38, by, 2);
+    // the nameboard on its two legs
+    const nx = P(166);
+    post(c, nx, by - 26, by, 2); post(c, nx + 38, by - 26, by, 2);
+    c.fillStyle = '#2a2a30'; c.fillRect(nx - 2, by - 30, 44, 12); c.fillStyle = '#f2ead6'; c.fillRect(nx - 1, by - 29, 42, 10);
+    text(c, 'COL HALT', nx + 20, by - 21, '#2a2a30', 7, 'center', 'Georgia, serif');
+    // the ropeway's tower, its bullwheel, the cable up and away toward the High Post; the cabin parked at the deck
+    const tx = P(224), ty = P(22);
+    post(c, tx, P(4), ty, 3); post(c, tx + 24, P(4), ty, 3);
+    for (let y = P(6); y < ty - 6; y += 22) { brace(c, tx + 2, y, tx + 25, y + 20); brace(c, tx + 25, y, tx + 2, y + 20); }
+    beam(c, tx - 6, tx + 32, P(4), 3);
+    c.strokeStyle = '#2e2a28'; c.lineWidth = 2; c.beginPath(); c.arc(tx + 14, P(4) - 6, 9, 0, 7); c.stroke(); c.beginPath(); c.moveTo(tx + 5, P(4) - 6); c.lineTo(tx + 23, P(4) - 6); c.moveTo(tx + 14, P(4) - 15); c.lineTo(tx + 14, P(4) + 3); c.stroke();
+    c.strokeStyle = '#2a2628'; c.lineWidth = 1; c.beginPath(); c.moveTo(tx + 5, P(4) - 12); c.lineTo(P(200), -2); c.moveTo(tx + 5, P(4)); c.lineTo(P(203), -2); c.stroke();
+    const cx2 = P(214), cy2 = P(22) - 18;
+    beam(c, P(212), tx + 4, cy2 - 6, 2); c.strokeStyle = '#2a2628'; c.lineWidth = 1; c.beginPath(); c.moveTo(cx2 + 11.5, cy2 - 4); c.lineTo(cx2 + 11.5, cy2); c.stroke();
+    c.fillStyle = '#b8402e'; c.fillRect(cx2, cy2, 22, 15); c.fillStyle = '#d05a40'; c.fillRect(cx2, cy2, 22, 2); c.fillStyle = '#7a2a20'; c.fillRect(cx2, cy2 + 13, 22, 2);
+    c.fillStyle = '#c8d8e8'; c.fillRect(cx2 + 3, cy2 + 4, 6, 5); c.fillRect(cx2 + 13, cy2 + 4, 6, 5); c.fillStyle = '#f0ead8'; text(c, 'HIGH POST', cx2 + 11, cy2 + 13, '#f0ead8', 3, 'center', 'monospace');
+    // the tunnel portal east (the door), and the letter box in the rock beside it
+    arch(c, P(236), P(22), P(3), P(8));
+    c.fillStyle = '#a07a38'; c.fillRect(P(236) - 2, P(19) + 2, 2, 6); c.fillStyle = '#e0bc68'; c.fillRect(P(236) - 2, P(19) + 2, 1, 6);
+  };
+
+  // ================================================================== THE FRONT (cached: over the terrain's edges)
+  COL.paintFront = function (c, room) {
+    // the overlook's fence: three weathered posts and two rails along its lip
+    for (const fx of [37, 39.5, 42.2]) { c.fillStyle = '#5a4030'; c.fillRect(R8(P(fx)), P(176) - 13, 2, 13); c.fillStyle = '#8a6a4a'; c.fillRect(R8(P(fx)), P(176) - 13, 1, 13); }
+    c.fillStyle = '#6a4a32'; c.fillRect(P(37), P(176) - 11, P(5.4), 1); c.fillRect(P(37), P(176) - 6, P(5.4), 1);
+    // the Lookout: the cairn, the wild crane's nest of folded scraps with its red thread
+    for (const [cx, cw, cy] of [[13.2, 10, 0], [13.6, 8, 3], [14, 6, 6], [14.3, 4, 8]]) { c.fillStyle = '#8a8478'; c.fillRect(R8(P(cx)), P(148) - 3 - cy, cw, 3); c.fillStyle = '#b0aa9c'; c.fillRect(R8(P(cx)), P(148) - 3 - cy, cw, 1); }
+    const nx = P(8), ny = P(148);
+    c.fillStyle = '#e8e0cc'; c.fillRect(nx, ny - 4, 22, 4); c.fillStyle = '#d0c6ae'; for (let k = 0; k < 5; k++) c.fillRect(nx + 1 + k * 4, ny - 5 - (k % 2), 4, 2);
+    c.strokeStyle = '#c8402e'; c.lineWidth = 1; c.beginPath(); c.moveTo(nx + 2, ny - 2); c.quadraticCurveTo(nx + 11, ny - 6, nx + 20, ny - 2); c.stroke();
+    // the Eyrie: a surveyors' bench on the rock at the high ledge's west end, facing out over the drop
+    c.fillStyle = '#5a3e28'; c.fillRect(P(104), P(30) - 5, 22, 2); c.fillRect(P(104) + 2, P(30) - 3, 2, 3); c.fillRect(P(104) + 18, P(30) - 3, 2, 3); c.fillStyle = '#8a6440'; c.fillRect(P(104), P(30) - 5, 22, 1);
+    // the letter box's brass plate and slot at the deck's end
+    c.fillStyle = '#7a5a20'; c.fillRect(P(235) - 1, P(19), 2, 3);
+
+    // the rails: the lower line on its bank, through the spur, across the trestle, on the east bank; the upper line
+    const rails = (x0, x1, y) => { for (let x = P(x0); x < P(x1); x += 4) { c.fillStyle = '#3a2a20'; c.fillRect(x, P(y) - 2, 3, 2); } c.fillStyle = '#6a6a72'; c.fillRect(P(x0), P(y) - 3, P(x1 - x0), 1); c.fillStyle = '#b4b4bc'; c.fillRect(P(x0), P(y) - 3, P(x1 - x0), 1); c.fillStyle = 'rgba(180,180,190,0.6)'; c.fillRect(P(x0), P(y) - 3, P(x1 - x0), 1); };
+    rails(92, 115, 178); rails(125, 150, 178); rails(150, 172, 178);
+    rails(122, 140, 30); rails(163, 236, 30);
+    // ferns and grass along the forest floor and the banks, in front of the ground's edge
+    for (let tx = 2; tx < room.W - 2; tx++) for (let ty = 100; ty < room.H - 2; ty++) {
+      const t = room.tiles[ty * room.W + tx], above = room.tiles[(ty - 1) * room.W + tx];
+      if (!(t === T.SOLID && above === T.EMPTY) || capKind(tx, ty) !== 'moss') continue;
+      const h = hash2(tx, ty, 440), x = P(tx), y = P(ty);
+      if (h > 0.82) {   // a fern: fronds arching both ways
+        for (let k = 0; k < 4; k++) { const L = 5 + k * 1.5, dir = k % 2 ? 1 : -1; c.fillStyle = k < 2 ? '#3e6a30' : '#5a8a3a'; for (let i = 0; i < L; i++) c.fillRect(R8(x + 4 + dir * i), R8(y - 2 - k * 1.5 - i * 0.5 + (i * i) * 0.06), 1, 1); }
+      } else if (h > 0.6) { c.fillStyle = '#5a8a36'; c.fillRect(x + ((h * 23) % 6 | 0), y - 4, 1, 4); c.fillStyle = '#7aa848'; c.fillRect(x + ((h * 31) % 6 | 0) + 1, y - 3, 1, 3); }
+      else if (h < 0.04) { c.fillStyle = '#c8a060'; c.fillRect(x + 3, y - 3, 3, 2); c.fillStyle = '#e8d8b8'; c.fillRect(x + 4, y - 1, 1, 1); }   // a toadstool
+    }
+    // the roots of the split pine, arching over the way under it
+    c.strokeStyle = '#4a3424'; c.lineWidth = 2;
+    for (const [x0, x1] of [[163, 160], [165, 162], [167, 170], [166, 172]]) { c.beginPath(); c.moveTo(P(x0), P(173.5)); c.quadraticCurveTo((P(x0) + P(x1)) / 2, P(175), P(x1), P(178)); c.stroke(); }
+  };
+
+
+  // ================================================================== THE LIVE LAYERS
+  const inView = (cam, x0, y0, x1, y1, pad = 32) => x1 > cam.x - pad && x0 < cam.x + VIEW_W + pad && y1 > cam.y - pad && y0 < cam.y + VIEW_H + pad;
+  // the falls: a tall strip of streaks painted once, scrolled down the face
+  let FALLS = null;
+  function fallsTex() {
+    if (FALLS) return FALLS;
+    const w = P(C.falls[1] - C.falls[0] + 1), h = 256, cv = canvas(w, h), c = cv.getContext('2d');
+    for (let x = 0; x < w; x++) for (let y = 0; y < h; y++) {
+      const v = vn(x * 0.35, y * 0.03, 470) * 0.6 + vn(x * 0.9, y * 0.08, 471) * 0.4, edge = Math.min(x, w - 1 - x);
+      const a = 0.42 + v * 0.45 - (edge < 3 ? (3 - edge) * 0.1 : 0);
+      const col = v > 0.72 ? [255, 255, 255] : v > 0.5 ? [214, 232, 242] : [150, 188, 210];
+      c.fillStyle = css(col, a.toFixed(2)); c.fillRect(x, y, 1, 1);
+    }
+    return (FALLS = cv);
+  }
+  // grass that leans away from her as she wades through it; birds that take off; lanterns that swing
+  const LIVE = {};
+  WAI.MTN.live = () => LIVE;
+  function initLive(room) {
+    if (LIVE.room === room) return;
+    LIVE.room = room; LIVE.tufts = []; LIVE.birds = []; LIVE.lamps = [];
+    for (let tx = 30; tx < 200; tx++) for (let ty = 120; ty < 190; ty++) {
+      const t = room.tiles[ty * room.W + tx], above = room.tiles[(ty - 1) * room.W + tx];
+      if (t !== T.SOLID || above !== T.EMPTY || capKind(tx, ty) !== 'moss') continue;
+      for (let k = 0; k < 2; k++) if (hash2(tx * 2 + k, ty, 480) > 0.45) LIVE.tufts.push({ x: P(tx) + 1 + k * 4 + ((hash2(tx, k, 481) * 3) | 0), y: P(ty), h: 4 + ((hash2(tx, ty + k, 482) * 4) | 0), lean: 0, v: 0, ph: hash2(tx, k, 483) * 6, col: hash2(tx, ty, 484) > 0.5 ? '#6a9a40' : '#4e7a30' });
+    }
+    for (const [x, y] of [[139, 178], [145, 178], [93, 178], [165, 139], [185, 130], [168, 30], [200, 30], [129, 30]]) LIVE.birds.push({ hx: P(x), hy: P(y), x: P(x), y: P(y), st: 'sit', t: hash2(x, y, 485) * 3, vx: 0, vy: 0, f: 1 });
+    for (const [x, y, k] of [[41.5, 170, 'lantern'], [C.hut[0] + 9.5, 125, 'lantern'], [99.5, 172, 'lantern'], [164, 25, 'lamp'], [201, 25, 'lamp'], [229, 25, 'lamp']]) LIVE.lamps.push({ x: P(x), y: P(y), k, a: 0, v: 0 });
+  }
+  const glow = (c, x, y, r, col, a) => { const g = c.createRadialGradient(x, y, 0, x, y, r); g.addColorStop(0, `rgba(${col},${a})`); g.addColorStop(1, `rgba(${col},0)`); c.fillStyle = g; c.fillRect(x - r, y - r, r * 2, r * 2); };
+
+  const upd0 = COL.update;
+  COL.update = function (room, dt, g) {
+    if (upd0) upd0.call(this, room, dt, g);
+    initLive(room);
+    const p = g.player, st = room.state, L = st.live || (st.live = { ground: true, vy: 0, dash: false });
+    if (g.room !== room || !p) return;
+    // a hard landing knocks loose a few pebbles (or a puff of snow); a dash scatters scraps of paper
+    L.air = p.onGround ? 0 : (L.air || 0) + dt;
+    if (p.onGround && !L.ground && L.vy >= 150 && L.airWas > 0.45) {
+      const k = capKind(Math.floor(p.cx / TL), Math.floor((p.y + p.h) / TL)), col = k === 'snow' ? '#f4f8fc' : k === 'scree' ? '#9a917f' : '#6a5a44';
+      for (let i = 0; i < 5; i++) g.fx.add({ x: p.cx + (Math.random() - 0.5) * 6, y: p.y + p.h - 1, vx: (Math.random() - 0.5) * 70, vy: -30 - Math.random() * 50, g: 420, t: 0.6, life: 0.6, size: 1, color: col, pebble: true });
+      // under the overhang, the jolt brings snow down off its lip
+      if (p.y + p.h <= P(64.5) && p.cx > P(130) && p.cx < P(176)) for (let i = 0; i < 10; i++) g.fx.add({ x: p.cx + (Math.random() - 0.5) * 30, y: P(56) + Math.random() * 3, vx: (Math.random() - 0.5) * 10, vy: 10 + Math.random() * 30, g: 120, t: 1.2, life: 1.2, color: '#ffffff' });
+    }
+    const dashing = p.state === 'dash';
+    if (dashing && !L.dash) for (let i = 0; i < 6; i++) { const a = Math.random() * 6.28; g.fx.add({ x: p.cx + Math.cos(a) * 6, y: p.cy + Math.sin(a) * 6, vx: Math.cos(a + 1.6) * 60, vy: Math.sin(a + 1.6) * 60 - 10, g: 30, t: 0.7, life: 0.7, size: 2, color: i % 2 ? '#f2ead6' : '#e0d4b8', paper: true }); }
+    L.ground = p.onGround; L.vy = p.vy; L.dash = dashing; L.airWas = L.air;
+    // the grass, the birds, the lanterns
+    const pcx = p.cx, pfy = p.y + p.h;
+    for (const u of LIVE.tufts) {
+      if (Math.abs(u.x - pcx) > 300) continue;
+      const dx = u.x - pcx, near = Math.abs(dx) < 7 && Math.abs(pfy - u.y) < 3 && !p.dead;
+      const want = Math.sin(g.time * 1.3 + u.ph) * 0.18 + (near ? Math.sign(dx || 1) * (1.1 - Math.abs(dx) / 8) + p.vx * 0.004 : 0);
+      u.v += (want - u.lean) * 900 * dt; u.v *= Math.pow(0.0005, dt); u.lean += u.v * dt;
+    }
+    for (const b of LIVE.birds) {
+      b.t += dt;
+      if (b.st === 'sit') {
+        if (!p.dead && Math.hypot(b.x - pcx, b.y - p.cy) < 46) { b.st = 'fly'; b.vx = (b.x > pcx ? 1 : -1) * (50 + Math.random() * 30); b.vy = -70; b.f = Math.sign(b.vx); b.t = 0; if (Math.random() < 0.5) Audio.sfx('paper'); }
+        else if (Math.random() < dt * 0.4) { b.f = -b.f; }
+      } else if (b.st === 'fly') {
+        b.vy += (-40 - b.vy) * dt; b.x += b.vx * dt; b.y += b.vy * dt + Math.sin(b.t * 18) * 0.3;
+        if (b.t > 6) { b.st = 'away'; b.t = 0; }
+      } else if (b.t > 14 && Math.hypot(b.hx - pcx, b.hy - p.cy) > 160) { b.st = 'sit'; b.x = b.hx; b.y = b.hy; b.t = 0; }
+    }
+    for (const l of LIVE.lamps) {
+      const dx = l.x - pcx, dy = l.y - p.cy, near = Math.abs(dx) < 12 && Math.abs(dy) < 14;
+      if (near) l.v += -p.vx * 0.04 * dt * 60 * 0.05;
+      l.v += (-l.a * 30 + Math.sin(g.time * 0.8 + l.x) * 0.4) * dt; l.v *= Math.pow(0.15, dt); l.a += l.v * dt;
+    }
+  };
+
+  COL.drawMid = function (c, room, g) {
+    const cam = g.cam, t = g.time;
+    // the falls, pouring from under the frozen head down the gorge's wall to the pool
+    const x0 = P(C.falls[0]), x1 = P(C.falls[1] + 1), y0 = P(C.falls[2]), y1 = P(C.pool);
+    if (inView(cam, x0, y0, x1, y1)) {
+      const tex = fallsTex(), off = (t * 150) % tex.height, ya = Math.max(y0, Math.floor(cam.y) - 8), yb = Math.min(y1, Math.floor(cam.y + VIEW_H) + 8);
+      for (let y = ya - ((ya - y0 + off) % tex.height); y < yb; y += tex.height) {
+        const sy = Math.max(0, ya - y), ey = Math.min(tex.height, yb - y);
+        if (ey > sy) c.drawImage(tex, 0, sy, tex.width, ey - sy, x0, y + sy, tex.width, ey - sy);
+      }
+      c.fillStyle = 'rgba(255,255,255,0.55)'; c.fillRect(x0, y0, x1 - x0, 2);
+    }
+    // the stream in its bed under the footbridge, glinting
+    const sx0 = P(C.stream[0]), sx1 = P(C.stream[1] + 1), sy = P(185);
+    if (inView(cam, sx0, sy, sx1, sy + 8)) {
+      c.fillStyle = 'rgba(80,130,150,0.85)'; c.fillRect(sx0, sy + 3, sx1 - sx0, 5);
+      for (let i = 0; i < 6; i++) { const xx = sx0 + ((i * 7 + t * 20) % (sx1 - sx0)); c.fillStyle = 'rgba(220,240,250,0.8)'; c.fillRect(R8(xx), sy + 4, 2, 1); }
+    }
+    // mist drifting between the trees of the wood, and up out of the gorge
+    if (inView(cam, P(40), P(140), P(152), P(188))) for (let i = 0; i < 9; i++) {
+      const span = P(115), mx = P(40) + ((i * 97 + t * (3 + i % 3)) % span), my = P(150) + hash2(i, 2, 710) * P(30) + Math.sin(t * 0.2 + i) * 6, r = 30 + hash2(i, 3, 710) * 30;
+      if (mx < cam.x - r || mx > cam.x + VIEW_W + r) continue;
+      const mg = c.createRadialGradient(mx, my, 2, mx, my, r); mg.addColorStop(0, 'rgba(226,234,238,0.16)'); mg.addColorStop(1, 'rgba(226,234,238,0)');
+      c.fillStyle = mg; c.beginPath(); c.ellipse(mx, my, r * 1.8, r * 0.55, 0, 0, 7); c.fill();
+    }
+    // the hoist's rope, from its wheel to the basket wherever it is
+    const H = room.ents.find(e => e.s.id === 'hoist');
+    if (H && inView(cam, H.x, P(96), H.x + H.w, H.y)) { c.fillStyle = '#5a4630'; c.fillRect(R8(H.x + H.w / 2), P(96) + 10, 1, R8(H.y - P(96) - 10)); }
+  };
+
+  COL.drawOver = function (c, room, g) {
+    initLive(room);
+    const cam = g.cam, t = g.time, p = g.player;
+    // the pool, over her feet; the spray where the falls come down; mist off the water
+    const px0 = P(112), px1 = P(150), py = P(C.pool);
+    if (inView(cam, px0, py - 40, px1, py)) {
+      c.fillStyle = 'rgba(70,120,140,0.55)'; c.fillRect(px0, py - 5, px1 - px0, 5);
+      c.fillStyle = 'rgba(200,230,240,0.7)'; for (let i = 0; i < 12; i++) c.fillRect(R8(px0 + ((i * 29 + t * 8) % (px1 - px0))), py - 5, 3, 1);
+      for (let i = 0; i < 10; i++) { const k = (t * 0.6 + i * 0.1) % 1, xx = P(C.falls[0]) + hash2(i, 1, 490) * P(9), yy = py - 4 - k * 40; c.fillStyle = `rgba(240,248,252,${0.35 * (1 - k)})`; c.beginPath(); c.arc(xx + Math.sin(t + i) * 4, yy, 3 + k * 8, 0, 7); c.fill(); }
+    }
+    // sunbeams slanting down through the wood
+    if (inView(cam, P(40), P(110), P(112), P(186))) {
+      c.save(); c.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < 4; i++) {
+        const bx = P(52 + i * 15), a = (0.05 + 0.03 * Math.sin(t * 0.35 + i * 1.7)).toFixed(3);
+        c.fillStyle = `rgba(255,226,170,${a})`; c.beginPath(); c.moveTo(bx, P(120)); c.lineTo(bx + 14, P(120)); c.lineTo(bx + 14 + P(30), P(184)); c.lineTo(bx + P(30) - 4, P(184)); c.closePath(); c.fill();
+      }
+      c.restore();
+      for (let i = 0; i < 14; i++) { const k = (t * 0.05 + hash2(i, 2, 491)) % 1, xx = P(50) + hash2(i, 3, 491) * P(56) + Math.sin(t * 0.5 + i) * 10, yy = P(184) - k * P(50); c.fillStyle = `rgba(255,236,190,${0.6 * Math.sin(k * 3.14)})`; c.fillRect(R8(xx), R8(yy), 1, 1); }
+    }
+    // the grass in front of her
+    for (const u of LIVE.tufts) {
+      if (u.x < cam.x - 8 || u.x > cam.x + VIEW_W + 8 || u.y < cam.y - 8 || u.y > cam.y + VIEW_H + 8) continue;
+      c.fillStyle = u.col;
+      for (let b = -1; b <= 1; b++) for (let k = 0; k < u.h; k++) { const f = k / u.h, lx = u.x + b * 1.5 + (u.lean * 4 + b * 0.6) * f * f; c.fillRect(R8(lx), u.y - 1 - k, 1, 1); }
+    }
+    // the birds
+    for (const b of LIVE.birds) {
+      if (b.st === 'away' || !inView(cam, b.x, b.y - 4, b.x + 4, b.y)) continue;
+      c.fillStyle = '#3a3030'; c.fillRect(R8(b.x), R8(b.y) - 3, 3, 2); c.fillStyle = '#c88a5a'; c.fillRect(R8(b.x) + (b.f > 0 ? 2 : 0), R8(b.y) - 2, 1, 1);
+      if (b.st === 'fly') { const w = Math.sin(b.t * 18) > 0 ? -2 : 1; c.fillStyle = '#3a3030'; c.fillRect(R8(b.x) - 1, R8(b.y) - 3 + w, 2, 1); c.fillRect(R8(b.x) + 2, R8(b.y) - 3 + w, 2, 1); }
+      else { c.fillRect(R8(b.x) + (b.f > 0 ? 3 : -1), R8(b.y) - 4, 1, 1); }
+    }
+    // lanterns and lamps: a little swing, a warm glow; the lit windows' glow
+    for (const l of LIVE.lamps) {
+      if (!inView(cam, l.x - 30, l.y - 30, l.x + 30, l.y + 30)) continue;
+      if (l.k === 'lantern') {
+        const ax = l.x + Math.sin(l.a) * 6, ay = l.y + Math.cos(l.a) * 6;
+        c.strokeStyle = '#3a2a20'; c.beginPath(); c.moveTo(l.x + 0.5, l.y); c.lineTo(ax + 0.5, ay); c.stroke();
+        c.fillStyle = '#2a2018'; c.fillRect(R8(ax) - 2, R8(ay), 5, 6); c.fillStyle = '#ffd27a'; c.fillRect(R8(ax) - 1, R8(ay) + 1, 3, 4);
+        c.save(); c.globalCompositeOperation = 'lighter'; glow(c, ax, ay + 3, 22, '255,190,110', 0.35); c.restore();
+      } else {
+        c.fillStyle = '#2a2a30'; c.fillRect(R8(l.x), R8(l.y), 1, P(30) - R8(l.y)); c.fillStyle = '#2a2a30'; c.fillRect(R8(l.x) - 2, R8(l.y) - 5, 5, 5); c.fillStyle = '#ffe0a0'; c.fillRect(R8(l.x) - 1, R8(l.y) - 4, 3, 3);
+        c.save(); c.globalCompositeOperation = 'lighter'; glow(c, l.x, l.y - 2, 26, '255,200,130', 0.3); c.restore();
+      }
+    }
+    c.save(); c.globalCompositeOperation = 'lighter';
+    for (const [wx, wy, r] of [[P(C.hut[0]) + 20, P(130) - 26, 30], [P(176) + 23, P(30) - 30, 26], [P(176) + 51, P(30) - 30, 26], [P(176) + 87, P(30) - 30, 26]])
+      if (inView(cam, wx - r, wy - r, wx + r, wy + r)) glow(c, wx, wy, r, '255,200,120', 0.22);
+    c.restore();
+    // smoke from the hut's stovepipe and the station's chimney, leaning east in the wind
+    for (const [sx, sy] of [[P(C.hut[0]) + 62, P(130) - 76], [P(176) + 102, P(30) - 98]]) {
+      if (!inView(cam, sx - 10, sy - 80, sx + 60, sy)) continue;
+      for (let i = 0; i < 8; i++) { const k = (t * 0.25 + i / 8) % 1; c.fillStyle = `rgba(220,220,226,${0.35 * (1 - k)})`; c.beginPath(); c.arc(sx + k * 40 + Math.sin(t + i) * 2, sy - k * 60, 2 + k * 6, 0, 7); c.fill(); }
+    }
+    // cloth in the wind: the survey flag on the top deck, a pennant on the overlook's post and the ropeway's tower, the
+    // Halt's faded bunting along its canopy
+    const flag = (x, y, h, w, cols, ph) => {
+      if (!inView(cam, x - 4, y - h - 10, x + w + 10, y + 4)) return;
+      c.fillStyle = '#4a3a2a'; c.fillRect(R8(x), R8(y - h), 1, R8(h));
+      for (let i = 0; i < w; i++) { const k = i / w, wv = Math.sin(t * 5 + ph - i * 0.5) * 1.6 * k; c.fillStyle = cols[Math.floor(k * cols.length)]; c.fillRect(R8(x + 1 + i), R8(y - h + wv), 1, R8(6 - k * 2)); }
+    };
+    flag(P(195.5), P(64), 34, 11, ['#d24a36', '#f4efe2', '#d24a36'], 0);
+    flag(P(42.2) + 1, P(176) - 13, 10, 8, ['#c8a060', '#a8804a'], 1.3);
+    flag(P(236), P(4) - 14, 12, 9, ['#d24a36', '#f4efe2'], 2.1);
+    flag(P(4), P(148), 26, 10, ['#3a6ab0', '#f4efe2', '#3a6ab0'], 0.7);
+    if (inView(cam, P(196), P(24), P(207), P(28))) for (let i = 0; i < 14; i++) {
+      const bx = P(191) + i * 8, by = P(30) - 40 + 2 + Math.sin(i * 0.4) * 1.5, wv = Math.sin(t * 3 + i) * 1.2;
+      c.fillStyle = ['#d24a36', '#e8c060', '#3a6ab0', '#f4efe2'][i % 4]; c.beginPath(); c.moveTo(bx, by); c.lineTo(bx + 6, by); c.lineTo(bx + 3 + wv, by + 6); c.fill();
+    }
+    // ferns in the near ground along the forest floor, a little faster than the world (they're nearer)
+    if (inView(cam, P(40), P(170), P(112), P(192))) for (let i = 0; i < 10; i++) {
+      const fx = P(44) + i * 58 + hash2(i, 1, 700) * 30 - (cam.x - P(40)) * 0.18, fy = P(190) + 2;
+      if (fx < cam.x - 30 || fx > cam.x + VIEW_W + 30) continue;
+      for (let k = 0; k < 7; k++) { const a = -2.6 + k * 0.42 + Math.sin(t * 1.1 + i + k) * 0.03, L = 18 + (k % 3) * 6; c.strokeStyle = k % 2 ? '#1c2c1e' : '#223626'; c.lineWidth = 3; c.beginPath(); c.moveTo(fx, fy); c.quadraticCurveTo(fx + Math.cos(a) * L * 0.5, fy + Math.sin(a) * L * 0.9, fx + Math.cos(a) * L, fy + Math.sin(a) * L * 0.6 + 6); c.stroke(); }
+    }
+    // up high, snow on the wind
+    const { ay } = camK(room, cam);
+    if (ay > 0.55) for (let i = 0; i < 40; i++) {
+      const sx = ((hash2(i, 1, 492) * 600 + t * (40 + hash2(i, 2, 492) * 30)) % 520) - 20, sy2 = ((hash2(i, 3, 492) * 300 + t * (12 + hash2(i, 4, 492) * 10)) % 290) - 10;
+      c.fillStyle = `rgba(255,255,255,${(0.6 * sstep(0.55, 0.8, ay)).toFixed(2)})`; c.fillRect(R8(cam.x + sx), R8(cam.y + sy2), 1, 1);
+    }
+  };
+
 })();
 
 // ---- src/main.js
