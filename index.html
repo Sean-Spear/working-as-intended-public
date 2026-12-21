@@ -15,7 +15,7 @@
 <canvas id="game"></canvas>
 <canvas id="ui"></canvas>
 <script>
-const WAI_BUILD = 'build 2026-12-18 · f0c7eb0';
+const WAI_BUILD = 'build 2026-12-20 · 30db0a2';
 // ---- src/core.js
 // ============================================================================
 // WORKING AS INTENDED — core: constants, math, RNG, input, audio
@@ -4080,17 +4080,7 @@ class Game {
   }
 
   // ---------------- camera & feel
-  snapCamera() { this.updateCamera(1, true); }
-  updateCamera(dt, snap) {
-    const p = this.player, r = this.room;
-    let tx = p.cx - VIEW_W / 2 + (p.facing * 16), ty = p.cy - VIEW_H / 2 - 10;
-    if (r.def.camera) { const o = r.def.camera(r, this, tx, ty); tx = o[0]; ty = o[1]; }
-    tx = r.pw <= VIEW_W ? (r.pw - VIEW_W) / 2 : clamp(tx, 0, r.pw - VIEW_W);
-    ty = r.ph <= VIEW_H ? (r.ph - VIEW_H) / 2 : clamp(ty, 0, r.ph - VIEW_H);
-    if (snap) { this.cam.x = tx; this.cam.y = ty; return; }
-    const k = 1 - Math.pow(0.0008, dt);
-    this.cam.x = lerp(this.cam.x, tx, k); this.cam.y = lerp(this.cam.y, ty, k);
-  }
+  // snapCamera() and updateCamera(dt): the camera controller, src/camera.js (DEVELOPER_NOTES §76; CAMERA.md)
   shake(t, a) { this.shakeT = Math.max(this.shakeT, t); this.shakeA = Math.max(this.shakeA, a); }
   freezeFrames(t) { this.hitstop = Math.max(this.hitstop, t); }
 
@@ -4139,6 +4129,283 @@ class Game {
 }
 
 Object.assign(WAI, { Game, Events, FX, SAVE_KEY });
+
+// ---- src/camera.js
+// ============================================================================
+// THE CAMERA (DEVELOPER_NOTES §76; CAMERA.md). One controller for the whole game.
+//
+// Four things, kept apart:
+//   1. the FOLLOW TARGET   where the camera wants to be, from Pell: a focus point that ignores small moves (dead
+//                          zones; vertically, the ground she stands on), a look-ahead that leans with sustained
+//                          movement (blended, never switched), and the room's authored framing (lookouts).
+//   2. the FOLLOW CAMERA   a critically damped spring that chases the target, stepped once per fixed simulation
+//                          step and never fed a rounded value. It runs all the time, cinematics or not.
+//   3. the CINEMATIC       an authored position (the Col's reveal, its glance) with a weight. The camera is the
+//                          follow camera blended toward it by that weight; when a cinematic lets go, the weight
+//                          eases back to 0 (or, skipped, the view cuts straight back to her).
+//   4. the RENDERED VIEW   computed only at draw time: interpolated between the last two simulation steps by the
+//                          display's position between them, then snapped to whole pixels in one place (view()),
+//                          and that one integer camera is what every layer (sky, parallax, tiles, sprites, lights,
+//                          UI anchors) is drawn with.
+// g.cam stays what it always was: the simulated camera (floats), the follow camera blended with any cinematic.
+// Nothing else writes it. Rooms ask for framing with def.cameraFrame and for cinematics with WAI.Camera.cine;
+// the old def.camera(room, g, tx, ty) hook (an absolute adjustment of the target) still works.
+// ============================================================================
+'use strict';
+
+(function () {
+  const sstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  // a critically damped spring toward a target (Game Programming Gems 4, 1.10): returns [x, v]. smoothTime is roughly
+  // the time to close most of the gap; it never overshoots a still target.
+  function damp(x, v, target, smoothTime, dt, maxSpeed = Infinity) {
+    const st = Math.max(0.0001, smoothTime), w = 2 / st, k = w * dt, e = 1 / (1 + k + 0.48 * k * k + 0.235 * k * k * k);
+    let d = x - target; const maxD = maxSpeed * st; d = clamp(d, -maxD, maxD); const t2 = x - d;
+    const tmp = (v + w * d) * dt; let nv = (v - w * tmp) * e, nx = t2 + (d + tmp) * e;
+    if ((target - x > 0) === (nx > target)) { nx = target; nv = (nx - target) / dt; nv = 0; }   // (never past a target it was closing on)
+    return [nx, nv];
+  }
+
+  // The tuning, in one place (CAMERA.md explains each).
+  const K = {
+    dzGround: 8, dzAir: 14,            // horizontal dead zone half-width (px): small on the ground, wider in the air (wall kicks)
+    upZone: 34, downZone: 6,           // vertical window about the ground she last stood on: a jump (30 px) doesn't move it
+    frameY: -150,                      // the camera's top, from her feet: she stands a little below the middle
+    smoothX: 0.17, smoothY: 0.2,       // the follow camera's springs (s)
+    walkLook: 20, fastLook: 140,        // look-ahead (px) at a walk, and added at ski speed
+    lookCommit: [0.15, 0.45],           // seconds of moving one way before the look-ahead leans that way (a wall kick never does)
+    lookSmooth: 0.45,                  // how gently the look-ahead itself moves (s)
+    climbLook: -46, fallLook: 70,      // vertical lean (px): up while she keeps climbing, down while she keeps falling
+    vyTau: 0.3,                        // the time constant of the averaged vertical speed the lean reads
+    leanSmooth: 0.5,
+    lookoutBreak: 12,                  // px she can shuffle at a lookout before it lets go
+  };
+
+  const Camera = {
+    K, damp,
+    state(g) {
+      if (!g.camc) g.camc = { step: 0, cutAt: -1, discontAt: -1, fx: 0, fy: 0, vx: 0, vy: 0, sx: 0, sy: 0, svx: 0, svy: 0,
+        lx: 0, lvx: 0, ly: 0, lvy: 0, ox: 0, oy: 0, ovx: 0, ovy: 0, vxAvg: 0, vyAvg: 0, dirT: 0, dirS: 0, air: 0,
+        still: 0, anchor: null, look: null, cine: null, mode: 'follow', clampX: false, clampY: false, prev: null, room: null };
+      return g.camc;
+    },
+    // Pell's true position (her integer pixels plus the fraction the physics carries), her feet's middle
+    feet(p) { return [p.x + (p.rx || 0) + p.w / 2, p.y + (p.ry || 0) + p.h]; },
+    bounds(r) {
+      return { x0: 0, x1: r.pw <= VIEW_W ? 0 : r.pw - VIEW_W, y0: 0, y1: r.ph <= VIEW_H ? 0 : r.ph - VIEW_H,
+        cx: r.pw <= VIEW_W ? Math.round((r.pw - VIEW_W) / 2) : null, cy: r.ph <= VIEW_H ? Math.round((r.ph - VIEW_H) / 2) : null };
+    },
+    clampT(r, x, y) {
+      const B = this.bounds(r);
+      return [B.cx !== null ? B.cx : clamp(x, B.x0, B.x1), B.cy !== null ? B.cy : clamp(y, B.y0, B.y1)];
+    },
+
+    // ------------------------------------------------------------------ 1. the follow target
+    target(g, C, dt, snap) {
+      const p = g.player, r = g.room, [px, py] = this.feet(p);
+      // horizontal focus: a dead zone, wider in the air
+      const dz = p.onGround ? K.dzGround : K.dzAir;
+      if (snap) C.fx = px; else { if (px > C.fx + dz) C.fx = px - dz; else if (px < C.fx - dz) C.fx = px + dz; }
+      // vertical focus: the ground she stands on; in the air it holds until she leaves a window about it
+      if (snap || p.onGround || g.heldCrane) C.fy = py;
+      else { if (py < C.fy - K.upZone) C.fy = py + K.upZone; else if (py > C.fy + K.downZone) C.fy = py - K.downZone; }
+      // averaged speeds (what the leans read: never one frame's velocity)
+      const a = snap ? 1 : 1 - Math.exp(-dt / 0.12), b = snap ? 1 : 1 - Math.exp(-dt / K.vyTau);
+      C.vxAvg += (p.vx - C.vxAvg) * a; C.vyAvg += (p.vy - C.vyAvg) * b;
+      C.air = p.onGround ? 0 : C.air + dt;
+      // look-ahead: leans the way she has kept moving, more the faster she goes; a stop keeps the lean, a reversal
+      // first takes it back to the middle, and only sustained movement the other way leans it over
+      const s = Math.abs(C.vxAvg) > 24 ? Math.sign(C.vxAvg) : 0;
+      if (s) { if (s === C.dirS) C.dirT += dt; else { C.dirS = s; C.dirT = snap ? 1 : 0; } }
+      if (snap && s) C.dirT = Math.max(C.dirT, 1);   // (a cut: the lean she'd have had, at once; nothing slides in after it)
+      let wantL = snap && !s ? 0 : C.lookWant || 0;   // (stopped: the lean stays where it was; a cut to a standing Pell: none)
+      if (snap && !s) { C.dirS = 0; C.dirT = 0; }
+      if (s) { const v = Math.abs(C.vxAvg); wantL = s * (K.walkLook * sstep(20, 85, v) + K.fastLook * sstep(110, 330, v)) * sstep(K.lookCommit[0], K.lookCommit[1], C.dirT); }
+      C.lookWant = wantL;
+      if (snap) { C.lx = wantL; C.lvx = 0; } else [C.lx, C.lvx] = damp(C.lx, C.lvx, wantL, K.lookSmooth, dt);
+      // vertical lean: up while she keeps rising (a wall climb, a crane on the wind), down when she keeps falling
+      let wantV = K.climbLook * sstep(25, 110, -C.vyAvg) * (p.onGround ? 0 : 1);
+      wantV += K.fallLook * sstep(90, 170, C.vyAvg) * sstep(0.2, 0.55, C.air);
+      if (snap) { C.ly = wantV; C.lvy = 0; } else [C.ly, C.lvy] = damp(C.ly, C.lvy, wantV, K.leanSmooth, dt);
+      // the room's authored framing (a lookout) on its own spring
+      this.framing(g, C, dt, snap, px, py);
+      let tx = C.fx + C.lx - VIEW_W / 2, ty = C.fy + K.frameY + C.ly;
+      tx += C.ox; ty += C.oy;
+      if (r.def.camera) { const o = r.def.camera(r, g, tx, ty); tx = o[0]; ty = o[1]; }   // (the old hook: an absolute adjustment)
+      const [cx, cy] = this.clampT(r, tx, ty);
+      C.clampX = Math.abs(cx - tx) > 0.01; C.clampY = Math.abs(cy - ty) > 0.01;
+      C.tx = cx; C.ty = cy;
+      return [cx, cy];
+    },
+    // Lookouts: def.cameraFrame(room, g, here) → { id, dx, dy, still, smooth, maxSpeed } or null, for where she stands
+    // (here: her feet in tiles). A look begins after she has stood still for `still` seconds; small shuffles on the
+    // spot (within K.lookoutBreak px, feet on the ground) pause the count but never restart it, and never end a look
+    // that has begun. Leaving the spot, jumping, or the request ending lets it go, on a quicker spring.
+    framing(g, C, dt, snap, px, py) {
+      const p = g.player, r = g.room, F = r.def.cameraFrame;
+      let req = F && !g.cutscene ? F(r, g, { x: px / TILE, y: py / TILE }) : null;
+      if (req && C.anchor && (Math.abs(px - C.anchor[0]) > K.lookoutBreak || Math.abs(py - C.anchor[1]) > 2 || !p.onGround)) { C.anchor = null; C.still = 0; C.look = null; }
+      if (!req) { C.anchor = null; C.still = 0; C.look = null; }
+      else {
+        if (!C.anchor) { if (p.onGround && Math.abs(p.vx) < 4) { C.anchor = [px, py]; C.still = 0; } }
+        else if (Math.abs(p.vx) < 4) C.still += dt;   // (a shuffle pauses the count)
+        if (C.look && C.look.id !== req.id) { C.look = null; C.still = 0; C.anchor = null; }
+        if (C.anchor && C.still >= (req.still || 0.9)) C.look = req;
+      }
+      const L = C.look, wx = L ? (L.dx || 0) : 0, wy = L ? (L.dy || 0) : 0;
+      const sm = L ? (L.smooth || 0.6) : 0.5, ms = L ? (L.maxSpeed || Infinity) : 1400;
+      if (snap) { C.ox = wx; C.oy = wy; C.ovx = C.ovy = 0; return; }
+      [C.ox, C.ovx] = damp(C.ox, C.ovx, wx, sm, dt, ms); [C.oy, C.ovy] = damp(C.oy, C.ovy, wy, sm, dt, ms);
+    },
+
+    // ------------------------------------------------------------------ 2 and 3: one simulation step
+    update(g, dt, snap) {
+      const C = this.state(g), r = g.room;
+      if (C.room !== r) { snap = true; C.room = r; }
+      const [tx, ty] = this.target(g, C, dt, snap);
+      if (snap) { C.sx = Math.round(tx); C.sy = Math.round(ty); C.svx = C.svy = 0; C.restX = C.restY = true; }
+      else {
+        // Each axis: the spring; and, come to rest, the camera settles on a whole pixel (the next one along the way it
+        // was going, never back) and stays there until the target is more than a pixel away (so a camera that has
+        // stopped never sits between pixels, and never makes small corrections at a boundary or about a still target).
+        for (const [k, v, t, sm, r] of [['sx', 'svx', tx, K.smoothX, 'restX'], ['sy', 'svy', ty, K.smoothY, 'restY']]) {
+          if (C[r] && Math.abs(t - C[k]) <= 1.0) continue;
+          C[r] = false; [C[k], C[v]] = damp(C[k], C[v], t, sm, dt);
+          if (Math.abs(C[v]) < 1.5 && Math.abs(C[k] - t) < 0.6) { C[k] = C[v] > 0.05 ? Math.ceil(C[k] - 1e-6) : C[v] < -0.05 ? Math.floor(C[k] + 1e-6) : Math.round(C[k]); C[v] = 0; C[r] = true; }
+        }
+      }
+      // the cinematic layer
+      let x = C.sx, y = C.sy, mode = 'follow';
+      const Q = C.cine;
+      if (Q) {
+        if (Q.room && Q.room !== r) C.cine = null;
+        else {
+          const pos = Q.at(g, Q, dt); if (pos) { if (dt > 0 && Q.t > 0) { Q.vx = (pos[0] - Q.x) / dt; Q.vy = (pos[1] - Q.y) / dt; } Q.x = pos[0]; Q.y = pos[1]; } Q.t += dt;
+          if (Q.out) { Q.w = Math.max(0, Q.w - dt / Math.max(0.001, Q.out)); if (Q.w <= 0) C.cine = null; }
+          else Q.w = Math.min(1, Q.w + dt / Math.max(0.001, Q.in || 0));
+          if (C.cine) {   // (the blend: smootherstep, so it starts and ends without a jolt)
+            const w = Q.w, e = w * w * w * (w * (w * 6 - 15) + 10); const [qx, qy] = this.clampT(r, Q.x, Q.y); x = C.sx + (qx - C.sx) * e; y = C.sy + (qy - C.sy) * e; mode = Q.out ? 'release' : 'cine'; }
+        }
+      }
+      if (snap) C.cutAt = C.step;
+      C.mode = snap ? 'cut' : mode;
+      g.cam.x = x; g.cam.y = y;
+      if (snap) { C.prev = { x, y }; }
+    },
+    // Called at the start of every simulation step: what the last step left, for the renderer to interpolate from.
+    beginStep(g) {
+      const C = this.state(g), p = g.player;
+      C.step++;
+      C.prev = { x: g.cam.x, y: g.cam.y, room: g.room };
+      if (p) { const [fx, fy] = this.feet(p); C.pprev = [fx, fy]; }
+      if (g.room) for (const e of g.room.ents) { e._x0 = e.x; e._y0 = e.y; }
+      for (const it of (p && p.carry) || []) { it._x0 = it.x; it._y0 = it.y; }
+    },
+    // the view jumped (a respawn far off, a skip): no interpolation across this step
+    discont(g) { const C = this.state(g); C.discontAt = C.step; },
+
+    // ------------------------------------------------------------------ 4. the rendered view
+    // a: where the display is between the last two steps (0 → the previous, 1 → the latest). Returns the integer camera
+    // the world is drawn at (x, y), Pell's integer position (px, py: her top-left, as p.x/p.y), and the float camera (fx, fy).
+    view(g, a = 1) {
+      const C = this.state(g), p = g.player;
+      const jump = C.cutAt === C.step || C.discontAt === C.step || !C.prev || C.prev.room !== g.room;
+      if (jump) a = 1;
+      const cx = C.prev && !jump ? C.prev.x + (g.cam.x - C.prev.x) * a : g.cam.x, cy = C.prev && !jump ? C.prev.y + (g.cam.y - C.prev.y) * a : g.cam.y;
+      let [fx, fy] = this.feet(p);
+      if (!jump && C.pprev && Math.abs(fx - C.pprev[0]) < 40 && Math.abs(fy - C.pprev[1]) < 40) { fx = C.pprev[0] + (fx - C.pprev[0]) * a; fy = C.pprev[1] + (fy - C.pprev[1]) * a; }
+      const tlx = fx - p.w / 2, tly = fy - p.h;          // her true top-left
+      // The world is drawn at the rounded camera; Pell, while she moves along an axis, at her rounded place ON THE
+      // SCREEN. Each of the three things the eye follows (the world, Pell in the world, Pell on the screen) then only
+      // ever steps the way it is going: rounding the camera and her world position separately would let her place on the
+      // screen go back and forth a pixel as the two roundings fall out of step (the old shiver). The price: while the
+      // camera moves she may be drawn up to a pixel from her exact world pixel. Standing still on an axis (feet on
+      // the ground, say) she is drawn exactly where she is.
+      const x = Math.round(cx), y = Math.round(cy);
+      const ex = Math.round(tlx), ey = Math.round(tly);
+      const mx = Math.abs(p.vx) > 1 && !p.dead, my = Math.abs(p.vy) > 1 && !p.onGround && !p.dead;
+      const px = mx ? clamp(x + Math.round(tlx - cx), ex - 1, ex + 1) : ex, py = my ? clamp(y + Math.round(tly - cy), ey - 1, ey + 1) : ey;
+      return { x, y, px, py, fx: cx, fy: cy, a };
+    },
+
+    // ------------------------------------------------------------------ cinematics
+    // spec: { id, at(g, Q, dt) → [x, y] (camera top-left, world px; called every step), in: blend-in seconds (0: at once),
+    //         room (the cinematic ends if the room changes; default the current room) }
+    cine(g, spec) {
+      const C = this.state(g);
+      C.cine = Object.assign({ w: spec.in ? 0 : 1, x: g.cam.x, y: g.cam.y, room: g.room, out: 0, t: 0 }, spec);
+      return C.cine;
+    },
+    // let go: blend back to the follow camera over `out` seconds; or cut: straight back to her (no sweep across the room)
+    release(g, id, opts = {}) {
+      const C = this.state(g), Q = C.cine; if (!Q || (id && Q.id !== id)) return;
+      if (opts.cut) { C.cine = null; g.cam.x = C.sx; g.cam.y = C.sy; C.cutAt = C.step; C.prev = { x: C.sx, y: C.sy, room: g.room }; return; }
+      Q.out = Math.max(0.001, opts.out || 0.5); Q.w = Math.min(Q.w, 1);
+      // by default the cinematic's point coasts to a stop (carrying on the way it was moving, slowing over a fraction of
+      // a second: no sudden halt) while the blend carries the view home to her
+      let vx = Q.vx || 0, vy = Q.vy || 0, hx = Q.x, hy = Q.y;
+      if (!opts.follow) Q.at = (g, Q, dt) => { const f = Math.exp(-dt / 0.25); hx += vx * dt; hy += vy * dt; vx *= f; vy *= f; return [hx, hy]; };
+    },
+    active(g, id) { const Q = g.camc && g.camc.cine; return !!(Q && (!id || Q.id === id)); },
+
+    // ------------------------------------------------------------------ diagnostics (development only)
+    // ?camdebug in the address (or localStorage 'wai.camdebug' = '1'); F9 toggles it then. Never on otherwise.
+    debugOn: false,
+    log: [],
+    record(g) {
+      if (!this.debugOn) return;
+      const C = g.camc, p = g.player; if (!C || !p) return;
+      this.log.push([C.step, +p.x.toFixed(1), +p.y.toFixed(1), Math.round(p.vx), Math.round(p.vy), +(C.tx || 0).toFixed(1), +(C.ty || 0).toFixed(1), +g.cam.x.toFixed(2), +g.cam.y.toFixed(2), C.mode]);
+      if (this.log.length > 1200) this.log.splice(0, this.log.length - 1200);
+    },
+    dump() { return 'step,px,py,vx,vy,targetX,targetY,camX,camY,mode\n' + this.log.map(r => r.join(',')).join('\n'); },
+    drawDebug(c, g, V) {
+      const C = g.camc, p = g.player; if (!C || !p || !g.room) return;
+      c.save();
+      const X = w => Math.round(w - V.x) + 0.5, Y = w => Math.round(w - V.y) + 0.5;
+      // the dead zone and the vertical window, about the focus
+      c.strokeStyle = 'rgba(80,220,255,0.8)'; c.lineWidth = 1;
+      const dz = p.onGround ? K.dzGround : K.dzAir; c.strokeRect(X(C.fx - dz), Y(C.fy - K.upZone), dz * 2, K.upZone + K.downZone);
+      // the target (+), the follow camera (o), the camera (x), as the middle of the screen each would give
+      const mid = (x, y) => [X(x + VIEW_W / 2), Y(y + VIEW_H / 2)];
+      let [a, b] = mid(C.tx, C.ty); c.strokeStyle = '#ff5050'; c.beginPath(); c.moveTo(a - 4, b); c.lineTo(a + 4, b); c.moveTo(a, b - 4); c.lineTo(a, b + 4); c.stroke();
+      [a, b] = mid(C.sx, C.sy); c.strokeStyle = '#50ff80'; c.strokeRect(a - 2, b - 2, 4, 4);
+      [a, b] = mid(g.cam.x, g.cam.y); c.strokeStyle = '#ffffff'; c.beginPath(); c.moveTo(a - 3, b - 3); c.lineTo(a + 3, b + 3); c.moveTo(a + 3, b - 3); c.lineTo(a - 3, b + 3); c.stroke();
+      const lines = [
+        `CAMERA  ${C.mode}${C.cine ? ' [' + C.cine.id + ' w ' + C.cine.w.toFixed(2) + ']' : ''}${C.look ? ' look:' + C.look.id : C.anchor ? ' still ' + C.still.toFixed(1) : ''}`,
+        `pell  ${p.x.toFixed(1)}, ${p.y.toFixed(1)}  v ${Math.round(p.vx)}, ${Math.round(p.vy)}  ${p.onGround ? 'ground' : 'air ' + C.air.toFixed(2)}`,
+        `target ${C.tx.toFixed(1)}, ${C.ty.toFixed(1)}  clamp ${C.clampX ? 'X' : '-'}${C.clampY ? 'Y' : '-'}`,
+        `sim    ${g.cam.x.toFixed(2)}, ${g.cam.y.toFixed(2)}  v ${Math.round(C.svx)}, ${Math.round(C.svy)}`,
+        `render ${V.x}, ${V.y}  a ${V.a.toFixed(2)}  pell drawn ${V.px}, ${V.py}`,
+        `look   ${C.lx.toFixed(1)}, ${C.ly.toFixed(1)}  frame ${C.ox.toFixed(0)}, ${C.oy.toFixed(0)}`,
+      ];
+      const top = VIEW_H - lines.length * 8 - 6;   // (bottom left: clear of the toasts, which sit top left)
+      c.fillStyle = 'rgba(10,14,24,0.72)'; c.fillRect(2, top, 196, lines.length * 8 + 4);
+      c.fillStyle = '#e8f4ff'; c.font = '7px monospace'; c.textBaseline = 'top';
+      lines.forEach((l, i) => c.fillText(l, 5, top + 2 + i * 8));
+      c.restore();
+    },
+  };
+  WAI.Camera = Camera;
+  try { Camera.debugOn = /[?&]camdebug/.test(location.search) || localStorage.getItem('wai.camdebug') === '1'; Camera.debugAllowed = Camera.debugOn; } catch (e) { }
+  if (typeof addEventListener === 'function') addEventListener('keydown', e => { if (e.key === 'F9' && Camera.debugAllowed) Camera.debugOn = !Camera.debugOn; });
+
+  // ------------------------------------------------------------------ the game's hooks
+  const G = Game.prototype;
+  G.snapCamera = function () { Camera.update(this, DT, true); };
+  G.updateCamera = function (dt, snap) { Camera.update(this, dt, !!snap); Camera.record(this); };
+  const up0 = G.update;
+  G.update = function (dt) { Camera.beginStep(this); return up0.call(this, dt); };
+  // a respawn: back at the checkpoint. Near: the camera glides there (no velocity carried over); far: a cut.
+  const rs0 = G.respawn;
+  G.respawn = function () {
+    const r = rs0.apply(this, arguments), C = Camera.state(this);
+    Camera.discont(this); C.svx = C.svy = 0; C.lvx = C.lvy = 0;
+    const [px, py] = Camera.feet(this.player);
+    const far = Math.abs(px - (this.cam.x + VIEW_W / 2)) > VIEW_W * 0.6 || Math.abs(py - (this.cam.y + VIEW_H / 2)) > VIEW_H * 0.6;
+    if (far) this.snapCamera(); else { C.fx = px; C.fy = py; C.lookWant = 0; C.dirT = 0; }
+    return r;
+  };
+})();
 
 // ---- src/ui.js
 // ============================================================================
@@ -19688,11 +19955,27 @@ WAI.courierNotice = courierNotice;
     ev0.call(this);
     this.events.on('folded', (ia, ib, r0, R2) => { if (ib === 'col_w' && R2 && R2.id === 'highcol') startReveal(R2, this); });
   };
+  // The reveal is a cinematic on the camera (WAI.Camera.cine, camera.js): an authored path the view follows exactly,
+  // blended over the follow camera (which keeps framing her underneath all along), so its end hands back to the very
+  // view she'd have had: no snap, no drift, nothing left moving. Skipped, the view cuts straight back to her.
   function startReveal(room, g) {
     const full = !g.save.colReveal;
-    room.state.reveal = { t: 0, full, y0: null, rise: full ? 3.0 : 1.1, hold: full ? 1.7 : 0.5, back: full ? 1.4 : 0.9, wait: full ? 0.5 : 0.2, toast: full && g._colToast };
+    const R = room.state.reveal = { t: 0, full, y0: null, rise: full ? 3.0 : 1.1, hold: full ? 1.7 : 0.5, back: full ? 1.4 : 0.9, wait: full ? 0.5 : 0.2, toast: full && g._colToast };
     g._colToast = null;
     if (full) g.cutscene = { kind: 'colReveal' };   // (the first time only: later, a glance up that never takes her controls)
+    WAI.Camera.cine(g, { id: 'colReveal', in: 0, at: (g) => revealAt(R, g) });
+  }
+  function revealAt(R, g) {
+    const C = g.camc; if (R.y0 === null) R.y0 = C.sy;
+    const ph = revealPhase(R), top = R.full ? 0 : R.y0 - P(60);
+    let k = 0;
+    if (R.t < ph.a) k = 0; else if (R.t < ph.b) k = ease((R.t - ph.a) / R.rise); else if (R.t < ph.c) k = 1; else k = 1 - ease(clamp((R.t - ph.c) / R.back, 0, 1));
+    return [C.sx, R.y0 + (top - R.y0) * k];
+  }
+  function endReveal(room, g, how) {
+    room.state.reveal = null;
+    if (g.cutscene && g.cutscene.kind === 'colReveal') g.cutscene = null;
+    WAI.Camera.release(g, 'colReveal', how);
   }
   const oe0 = COL.onEnter;
   COL.onEnter = function (r, g, prev) {
@@ -19714,42 +19997,31 @@ WAI.courierNotice = courierNotice;
   COL.update = function (room, dt, g) {
     if (u0) u0.call(this, room, dt, g);
     const R = room.state.reveal; if (!R) return;
-    if (g.room !== room || g.player.dead) { room.state.reveal = null; if (g.cutscene && g.cutscene.kind === 'colReveal') g.cutscene = null; return; }
+    if (g.room !== room || g.player.dead) { endReveal(room, g, { out: 0.4 }); return; }
     R.t += dt;
     const ph = revealPhase(R);
-    if (!R.full && (Input.down.left || Input.down.right || Input.down.jump || Input.down.dash || Input.down.up || Input.down.down)) { room.state.reveal = null; return; }   // (the glance: any move ends it)
-    if (R.t > 0.35 && R.t < ph.c && (Input.pressed.jump || Input.pressed.dash || Input.pressed.interact)) {   // skip: straight to the way back
-      R.t = ph.c + R.back * 0.5; if (R.toast) { g.toast(...R.toast); R.toast = null; }
+    if (!R.full && (Input.down.left || Input.down.right || Input.down.jump || Input.down.dash || Input.down.up || Input.down.down)) { endReveal(room, g, { out: 1.0 }); return; }   // (the glance: any move ends it, the view easing home as she goes)
+    if (R.full && R.t > 0.35 && R.t < ph.d && (Input.pressed.jump || Input.pressed.dash || Input.pressed.interact)) {   // skip: her controls back at once, the view cut straight back to her
+      if (R.toast) { g.toast(...R.toast); R.toast = null; }
+      endReveal(room, g, { cut: true }); g.fade = { t: 0.3, dur: 0.3 };
+      if (!g.save.colReveal) { g.save.colReveal = g.day || 1; g.writeSave(); }
+      return;
     }
     if (R.toast && R.t >= ph.b) { g.toast(...R.toast); R.toast = null; }
-    if (R.t >= ph.d) { room.state.reveal = null; if (g.cutscene && g.cutscene.kind === 'colReveal') g.cutscene = null; if (!g.save.colReveal) { g.save.colReveal = g.day || 1; g.writeSave(); } }
+    if (R.t >= ph.d) { endReveal(room, g, { out: 0.3 }); if (!g.save.colReveal) { g.save.colReveal = g.day || 1; g.writeSave(); } }
   };
-  COL.camera = function (room, g, tx, ty) {
-    const p = g.player, st = room.state.cam || (room.state.cam = { ly: 0, t: g.time }), dt = clamp(g.time - st.t, 0, 0.1); st.t = g.time;
-    const R = room.state.reveal;
-    if (R) {
-      if (R.y0 === null) R.y0 = ty;
-      const ph = revealPhase(R), top = R.full ? 0 : R.y0 - P(60);
-      let k = 0;
-      if (R.t < ph.a) k = 0; else if (R.t < ph.b) k = ease((R.t - ph.a) / R.rise); else if (R.t < ph.c) k = 1; else k = 1 - ease(clamp((R.t - ph.c) / R.back, 0, 1));
-      return [tx, R.y0 + (top - R.y0) * k];
-    }
-    // look-ahead: a little up while she climbs (wall, crane rising, a jump up), down when she drops fast;
-    // and at three places, standing still, the view leans to show what's there
-    let want = 0;
-    const climbing = !p.onGround && (p.vy < -40 || (p.wallDir && p.wallDir() && p.vy < 60) || (g.heldCrane && p.vy < 0));
-    if (climbing) want = -34; else if (!p.onGround && p.vy > 150) want = 46;
-    st.still = (p.onGround && Math.abs(p.vx) < 4) ? (st.still || 0) + dt : 0;
-    if (st.still > 0.9) {
-      const x = p.cx / TILE, y = (p.y + p.h) / TILE;
-      if (x > 27 && x < 43 && Math.abs(y - 176) < 1) want = -90;            // the overlook: the mountain above
-      else if (x > 161 && x < 172 && Math.abs(y - 30) < 1) want = 110;      // the Halt's west end: everything below
-      else if (x > 111 && x < 122 && Math.abs(y - 64) < 1) want = 96;       // the head of the falls: straight down
-      else if (x > 102.5 && x < 111 && Math.abs(y - 30) < 1 && st.still > 1.6) want = P(150);   // the Eyrie: the whole climb, slowly, all the way down to the wood
-      else if (x > 172 && x < 196 && Math.abs(y - 130) < 1) want = -40;     // the terrace: the scaffold above
-    }
-    st.ly += (want - st.ly) * (1 - Math.pow(Math.abs(want - st.ly) > 200 && want > st.ly ? 0.62 : 0.12, dt));   // (a long look down goes slowly; coming back is quick)
-    return [tx, ty + st.ly];
+  // Lookouts (camera.js: def.cameraFrame): standing still at five places, the view leans to show what's there. The
+  // controller owns the timing: the count starts when she stops, a shuffle on the spot pauses it but never restarts
+  // it, and once a look has begun only leaving the spot (or a jump) ends it. Climbing and falling leans are the
+  // controller's own now (the same everywhere), not this room's.
+  COL.cameraFrame = function (room, g, h) {
+    const x = h.x, y = h.y;
+    if (x > 27 && x < 43 && Math.abs(y - 176) < 1) return { id: 'overlook', dy: -90, still: 0.9, smooth: 0.7 };              // the overlook: the mountain above
+    if (x > 161 && x < 172 && Math.abs(y - 30) < 1) return { id: 'halt', dy: 110, still: 0.9, smooth: 0.8 };                // the Halt's west end: everything below
+    if (x > 111 && x < 122 && Math.abs(y - 64) < 1) return { id: 'falls', dy: 96, still: 0.9, smooth: 0.8 };                // the head of the falls: straight down
+    if (x > 102.5 && x < 111 && Math.abs(y - 30) < 1) return { id: 'eyrie', dy: P(150), still: 1.6, smooth: 1.5, maxSpeed: 330 };   // the Eyrie: the whole climb, slowly, all the way down to the wood
+    if (x > 172 && x < 196 && Math.abs(y - 130) < 1) return { id: 'terrace', dy: -40, still: 0.9, smooth: 0.7 };          // the terrace: the scaffold above
+    return null;
   };
 
 
@@ -20605,21 +20877,44 @@ const Main = {
     UI.vp = { x: x * dpr, y: y * dpr, w: w * dpr, h: h * dpr, s: si * dpr };
     this.W = W * dpr; this.H = H * dpr;
   },
-  frame(t) {
-    const dt = Math.min(0.1, (t - this.last) / 1000); this.last = t;
+  // The display's clock drives a fixed 60 Hz simulation (DT); what is drawn is interpolated between the last two
+  // simulation steps by how far the display is between them (alpha), so the world moves evenly at any refresh rate
+  // (DEVELOPER_NOTES §76). A frame time within half a millisecond of a whole number of steps counts as exactly that
+  // (vsync jitter would otherwise alternate frames of no step and two steps).
+  advance(t) {
+    let dt = Math.min(0.1, (t - this.last) / 1000); this.last = t;
+    const k = Math.round(dt / DT); if (k >= 1 && Math.abs(dt - k * DT) < 0.0005) dt = k * DT;
     this.acc += dt;
     let n = 0;
-    while (this.acc >= DT && n < 5) { this.game.update(DT); this.acc -= DT; n++; }
+    while (this.acc >= DT - 1e-9 && n < 5) { this.game.update(DT); this.acc -= DT; n++; }
     if (n === 5) this.acc = 0;
+    return this.alpha = clamp(this.acc / DT, 0, 1);
+  },
+  frame(t) {
+    this.advance(t);
     this.draw();
     requestAnimationFrame(tt => this.frame(tt));
   },
-  step(frames = 1) { for (let i = 0; i < frames; i++) this.game.update(DT); },   // used by tests
+  alpha: 1,
+  step(frames = 1) { for (let i = 0; i < frames; i++) this.game.update(DT); this.alpha = 1; },   // used by tests
+  // Everything is drawn from ONE view: the camera and Pell interpolated to the display's moment and snapped to whole
+  // pixels together (WAI.Camera.view). While drawing, g.cam is that integer camera and Pell and the moving things are
+  // where the view puts them; the simulation's own values are put back afterwards.
   draw() {
     const g = this.game, c = this.ctx;
-    if (g.mode === 'title' || !g.room) { c.fillStyle = '#000'; c.fillRect(0, 0, VIEW_W, VIEW_H); }
-    else this.drawWorld(c, g);
-    UI.draw(this.uctx, g, this.W, this.H);
+    if (g.mode === 'title' || !g.room) { c.fillStyle = '#000'; c.fillRect(0, 0, VIEW_W, VIEW_H); UI.draw(this.uctx, g, this.W, this.H); return; }
+    const Cam = WAI.Camera, a = this.alpha, V = Cam.view(g, a), p = g.player;
+    const cam0 = g.cam, px0 = p.x, py0 = p.y, moved = [];
+    const lerpIn = (o) => { if (o._x0 === undefined || (o._x0 === o.x && o._y0 === o.y) || Math.abs(o.x - o._x0) > 40 || Math.abs(o.y - o._y0) > 40) return; moved.push([o, o.x, o.y]); o.x = o._x0 + (o.x - o._x0) * V.a; o.y = o._y0 + (o.y - o._y0) * V.a; };
+    try {
+      g.cam = { x: V.x, y: V.y }; p.x = V.px; p.y = V.py;
+      if (V.a < 1) { for (const e of g.room.ents) lerpIn(e); for (const it of p.carry) lerpIn(it); }
+      this.drawWorld(c, g);
+      if (Cam.debugOn) Cam.drawDebug(c, g, V);
+      UI.draw(this.uctx, g, this.W, this.H);
+    } finally {
+      g.cam = cam0; p.x = px0; p.y = py0; for (const [o, x, y] of moved) { o.x = x; o.y = y; }
+    }
   },
   drawWorld(c, g) {
     this.renderView(c, g, g.room, g.cam, true);
